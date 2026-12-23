@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ap": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "exec ~/.local/bin/autopilot-mcp --mcp"
+      ]
+    }
+  }
+}

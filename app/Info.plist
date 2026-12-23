@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.autopilot-mac</string>
+<key>CFBundleName</key><string>AutopilotMac</string>
+<key>NSMicrophoneUsageDescription</key><string>Autopilot listens only while you hold the talk hotkey. Speech is transcribed locally by Whisper.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Autopilot can use Apple on-device speech recognition to understand your voice commands. Audio stays on this Mac.</string>
+</dict></plist>

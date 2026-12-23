@@ -1,0 +1,17 @@
+{
+  "name": "autopilot-skydive",
+  "displayName": "Autopilot SkyDive",
+  "version": "0.4.0",
+  "description": "SkyDive-style macOS desktop agent for Antigravity: glowing second cursor, curved pointer callouts, Set-of-Marks grounding, real-mouse yield, and Touch ID safety.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Anatolii Petrov",
+    "url": "https://github.com/ShadowUser2022"
+  },
+  "repository": "https://github.com/ShadowUser2022/autopilot-mac",
+  "suggestedPrompts": [
+    "Show a pointer arrow to the Export button in the front app",
+    "In Safari, open the Downloads list using Autopilot",
+    "Observe the frontmost app and list clickable UI elements"
+  ]
+}

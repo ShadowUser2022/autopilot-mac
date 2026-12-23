@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""
+Two-way bridge & MCP stdio server for Autopilot Mac (127.0.0.1:8765).
+
+CLI usage:
+  python3 scripts/autopilot_mcp.py status
+  python3 scripts/autopilot_mcp.py selftest
+  python3 scripts/autopilot_mcp.py observe [app_name]
+  python3 scripts/autopilot_mcp.py som [--out /path/to/som.jpg] [--no-overlay] [--app AppName]
+  python3 scripts/autopilot_mcp.py annotate '{"pick":2,"text":"Click File","seconds":6}'
+  python3 scripts/autopilot_mcp.py act '{"action":"hover","x":540,"y":340,"reason":"test"}'
+  python3 scripts/autopilot_mcp.py run_task '{"goal":"open View menu","app":"Notes","context":"..."}'
+  python3 scripts/autopilot_mcp.py goal "open the View menu"
+  python3 scripts/autopilot_mcp.py stop
+
+MCP server usage:
+  python3 scripts/autopilot_mcp.py --mcp
+"""
+
+import base64
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+HOST = "127.0.0.1"
+PORT = 8765
+
+
+def _find_autopilot_app() -> Optional[Path]:
+    candidates = []
+    env_path = os.environ.get("AUTOPILOT_APP_PATH", "").strip()
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+    candidates.extend([
+        Path(__file__).resolve().parent.parent / "dist" / "Autopilot.app",
+        Path.home() / "Applications" / "Autopilot.app",
+        Path("/Applications/Autopilot.app"),
+    ])
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def ensure_autopilot_running() -> bool:
+    app = _find_autopilot_app()
+    if app is None:
+        return False
+    try:
+        subprocess.Popen(
+            ["/usr/bin/open", "-g", str(app)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return False
+
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((HOST, PORT), timeout=0.4):
+                return True
+        except OSError:
+            time.sleep(0.25)
+    return False
+
+
+def _send_once(payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    with socket.create_connection((HOST, PORT), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(line.encode("utf-8"))
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    raw = buf.decode("utf-8", errors="replace").strip()
+    if not raw:
+        return {"ok": False, "error": "Empty reply from Autopilot."}
+    return json.loads(raw)
+
+
+def send_cmd(payload: Dict[str, Any], timeout: float = 25.0) -> Dict[str, Any]:
+    try:
+        return _send_once(payload, timeout)
+    except ConnectionRefusedError:
+        if payload.get("cmd") != "stop" and ensure_autopilot_running():
+            try:
+                return _send_once(payload, timeout)
+            except Exception as exc:
+                return {"ok": False, "error": f"Bridge error after auto-launch: {exc}"}
+        return {
+            "ok": False,
+            "error": "Autopilot is not running on 127.0.0.1:8765 and could not auto-launch. Run ./scripts/install.sh or open dist/Autopilot.app.",
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"Bridge error: {exc}"}
+
+
+MCP_TOOLS = [
+    {
+        "name": "autopilot_status",
+        "description": "Check Autopilot Mac status, active brain slot, permissions (axTrusted/screenAccess), and execution mode (dryRun / stepByStep / skydiveFlow). Auto-launches Autopilot.app if needed.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "autopilot_observe",
+        "description": "Read clickable Accessibility and Vision OCR UI elements of the target macOS app with numeric IDs and screen coordinates.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "Optional target app name to focus and inspect (e.g. 'Safari', 'Finder', 'Notes')"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "autopilot_som",
+        "description": "Capture a Set-of-Marks (SoM) annotated screenshot with numbered cyan boxes and optionally flash them on screen for 4.5s.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "Optional target app name"},
+                "overlay": {"type": "boolean", "description": "Flash live boxes on screen (default true)"},
+                "out": {"type": "string", "description": "Optional path to save annotated JPEG"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "autopilot_annotate",
+        "description": "Draw a glowing curved pointer arrow, target frame, and caption callout on screen to draw the user's attention to an element without moving their mouse.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Short caption shown in the callout pill"},
+                "app": {"type": "string", "description": "Optional target app name"},
+                "pick": {"type": "integer", "description": "1-based element ID from autopilot_observe"},
+                "x": {"type": "number", "description": "Global Quartz X coordinate (if pick omitted)"},
+                "y": {"type": "number", "description": "Global Quartz Y coordinate (if pick omitted)"},
+                "w": {"type": "number", "description": "Target box width (default 44)"},
+                "h": {"type": "number", "description": "Target box height (default 28)"},
+                "seconds": {"type": "number", "description": "How long to show the arrow (default 6.0)"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "autopilot_act",
+        "description": "Perform a mouse or keyboard action via Autopilot's glowing second cursor and safety gate (click, double_click, right_click, hover, drag, scroll, type, key).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "Optional target app name to focus before acting"},
+                "action": {
+                    "type": "string",
+                    "enum": ["click", "double_click", "right_click", "hover", "drag", "scroll", "type", "key"],
+                },
+                "pick": {"type": "integer", "description": "1-based element ID from autopilot_observe"},
+                "x": {"type": "number", "description": "Global Quartz X coordinate (if pick is omitted)"},
+                "y": {"type": "number", "description": "Global Quartz Y coordinate (if pick is omitted)"},
+                "to_x": {"type": "number", "description": "Drag destination X"},
+                "to_y": {"type": "number", "description": "Drag destination Y"},
+                "text": {"type": "string", "description": "Text to type or key combo (e.g. 'cmd+c', 'return')"},
+                "dx": {"type": "number", "description": "Horizontal scroll delta"},
+                "dy": {"type": "number", "description": "Vertical scroll delta (negative = down, positive = up)"},
+                "reason": {"type": "string", "description": "Short label shown to user"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "autopilot_run_task",
+        "description": "Execute a multi-step UI goal inside Autopilot using its configured Brain with isolated per-task context, waiting until completion and returning a clean summary.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "Clear goal for the desktop task"},
+                "context": {"type": "string", "description": "Self-contained context brief for this single task"},
+                "app": {"type": "string", "description": "Optional target macOS app name (launched if not running)"},
+                "max_steps": {"type": "integer", "description": "Max UI steps (1..20, default 12)"},
+            },
+            "required": ["goal"],
+        },
+    },
+    {
+        "name": "autopilot_stop",
+        "description": "Immediately stop Autopilot Mac, clear overlays, and hide the cursor.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+]
+
+
+def handle_mcp_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    if name == "autopilot_status":
+        return send_cmd({"cmd": "ping"})
+    if name == "autopilot_observe":
+        payload: Dict[str, Any] = {"cmd": "observe"}
+        if args.get("app"):
+            payload["app"] = args["app"]
+        return send_cmd(payload)
+    if name == "autopilot_som":
+        payload = {"cmd": "som", "overlay": bool(args.get("overlay", True))}
+        if args.get("app"):
+            payload["app"] = args["app"]
+        res = send_cmd(payload, timeout=20.0)
+        b64 = res.pop("jpegBase64", "")
+        out_path = args.get("out")
+        if b64 and out_path:
+            raw = base64.b64decode(b64)
+            with open(out_path, "wb") as f:
+                f.write(raw)
+            res["savedTo"] = out_path
+            res["jpegBytes"] = len(raw)
+        elif b64:
+            res["jpegBytes"] = len(base64.b64decode(b64))
+        return res
+    if name == "autopilot_annotate":
+        payload = dict(args)
+        payload["cmd"] = "annotate"
+        return send_cmd(payload)
+    if name == "autopilot_act":
+        payload = dict(args)
+        payload["cmd"] = "act"
+        return send_cmd(payload, timeout=60.0)
+    if name == "autopilot_run_task":
+        payload = dict(args)
+        payload["cmd"] = "run_task"
+        return send_cmd(payload, timeout=240.0)
+    if name == "autopilot_stop":
+        return send_cmd({"cmd": "stop"})
+    return {"ok": False, "error": f"Unknown tool: {name}"}
+
+
+def run_mcp_server() -> None:
+    for raw_line in sys.stdin:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            req = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+
+        req_id = req.get("id")
+        method = req.get("method", "")
+        params = req.get("params") or {}
+
+        if req_id is None:
+            continue
+
+        if method == "initialize":
+            result = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "autopilot-skydive", "version": "0.4.0"},
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": MCP_TOOLS}
+        elif method == "tools/call":
+            tool_name = params.get("name", "")
+            tool_args = params.get("arguments") or {}
+            res = handle_mcp_tool(tool_name, tool_args)
+            result = {
+                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+                "isError": not bool(res.get("ok", False)),
+            }
+        else:
+            err = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+            sys.stdout.write(json.dumps(err) + "\n")
+            sys.stdout.flush()
+            continue
+
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__.strip())
+        return 1
+    if args[0] == "--mcp":
+        run_mcp_server()
+        return 0
+
+    cmd = args[0]
+    if cmd == "som":
+        out_path = None
+        overlay = True
+        app_name = None
+        i = 1
+        while i < len(args):
+            if args[i] == "--out" and i + 1 < len(args):
+                out_path = args[i + 1]
+                i += 2
+            elif args[i] == "--app" and i + 1 < len(args):
+                app_name = args[i + 1]
+                i += 2
+            elif args[i] == "--no-overlay":
+                overlay = False
+                i += 1
+            else:
+                i += 1
+        payload: Dict[str, Any] = {"cmd": "som", "overlay": overlay}
+        if app_name:
+            payload["app"] = app_name
+        res = send_cmd(payload, timeout=20.0)
+        b64 = res.pop("jpegBase64", "")
+        if b64 and out_path:
+            raw = base64.b64decode(b64)
+            with open(out_path, "wb") as f:
+                f.write(raw)
+            res["savedTo"] = out_path
+            res["jpegBytes"] = len(raw)
+        elif b64:
+            res["jpegBytes"] = len(base64.b64decode(b64))
+    elif cmd == "observe":
+        payload = {"cmd": "observe"}
+        if len(args) > 1:
+            payload["app"] = " ".join(args[1:]).strip()
+        res = send_cmd(payload)
+    elif cmd in ("status", "ping", "stop", "resume", "selftest"):
+        res = send_cmd({"cmd": "ping" if cmd == "status" else cmd})
+    elif cmd in ("goal", "steer"):
+        text = " ".join(args[1:]).strip()
+        if not text:
+            print(json.dumps({"ok": False, "error": "Missing text"}))
+            return 1
+        res = send_cmd({"cmd": cmd, "text": text})
+    elif cmd in ("act", "annotate", "run_task"):
+        if len(args) < 2:
+            print(json.dumps({"ok": False, "error": f"Pass JSON object after '{cmd}'"}))
+            return 1
+        payload = json.loads(args[1])
+        payload["cmd"] = cmd
+        t = 240.0 if cmd == "run_task" else 60.0
+        res = send_cmd(payload, timeout=t)
+    else:
+        print(json.dumps({"ok": False, "error": f"Unknown command: {cmd}"}))
+        return 1
+
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok", False) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
