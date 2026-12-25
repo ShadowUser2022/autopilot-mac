@@ -353,9 +353,29 @@ struct SettingsView: View {
                            subtitle: agent.executionMode == .dryRun ? "Dry-run (safe default): previews cursor without clicking or typing" :
                                      agent.executionMode == .stepByStep ? "Step-by-step: every click or key press waits for your Enter" :
                                      "SkyDive Flow: runs continuously, yields if you move your mouse, Touch ID on risky steps") {
-                    Picker("", selection: $agent.executionMode) {
+                    Picker("", selection: Binding(get: { agent.executionMode }, set: { agent.requestExecutionMode($0) })) {
                         ForEach(ExecutionMode.allCases, id: \.self) { Text($0.title).tag($0) }
                     }.labelsHidden().frame(width: 200)
+                }
+                SettingRow(symbol: "touchid", title: "Strict Touch ID (no Mac password)",
+                           subtitle: agent.strictTouchID
+                               ? "ON: critical steps & unlocking looser modes accept Touch ID only (Mac password blocked)"
+                               : "Off: falls back to Mac password when Touch ID is unavailable") {
+                    Toggle("", isOn: Binding(get: { agent.strictTouchID }, set: { agent.requestStrictTouchID($0) }))
+                        .labelsHidden().toggleStyle(.switch)
+                }
+                SettingRow(symbol: "app.badge.checkmark", title: "Default allowed app",
+                           subtitle: "Auto-continues after 5s popup; other apps require Touch ID") {
+                    Picker("", selection: Binding(get: { agent.defaultAllowedApp }, set: { agent.requestDefaultAllowedApp($0) })) {
+                        ForEach(agent.availableSelectableApps(), id: \.self) { Text($0).tag($0) }
+                    }.labelsHidden().frame(width: 200)
+                }
+                SettingRow(symbol: "lock.shield", title: "App access popup gate",
+                           subtitle: agent.defaultSafariOnly
+                               ? "ON: shows popup before granting access (5s default app, Touch ID for others)"
+                               : "Off: allows immediate access when Scope Lock is unlocked") {
+                    Toggle("", isOn: Binding(get: { agent.defaultSafariOnly }, set: { agent.requestDefaultSafariOnly($0) }))
+                        .labelsHidden().toggleStyle(.switch)
                 }
                 SettingRow(symbol: "folder", title: "Tasks folder", subtitle: "Saved recordings", divider: false) {
                     Button("Show") { NSWorkspace.shared.open(TaskRunner.dir) }

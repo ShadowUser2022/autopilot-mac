@@ -12,6 +12,7 @@ final class UserYieldMonitor {
     private var onYieldCallback: (() -> Void)?
 
     private(set) var isYielded = false
+    var pausedForBackgroundSafari = false
 
     func start(onYield: @escaping () -> Void) {
         stop()
@@ -44,6 +45,7 @@ final class UserYieldMonitor {
     }
 
     private func handleEvent(_ ev: NSEvent) {
+        if pausedForBackgroundSafari { return }
         guard !isYielded else { return }
         // Ignore our own synthetic CGEvent moves/drags
         if Date().timeIntervalSince(ActionRunner.lastSyntheticAt) < 0.16 { return }

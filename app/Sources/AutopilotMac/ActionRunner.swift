@@ -79,9 +79,36 @@ enum ActionRunner {
     }
 
     private static func activateApp(_ bundleID: String) {
+        if let s = ScopeLock.shared.current {
+            guard let lockedApp = NSRunningApplication(processIdentifier: s.pid) else { return }
+            lockedApp.activate(options: [.activateIgnoringOtherApps])
+            if s.mode == .window {
+                let root = AXUIElementCreateApplication(s.pid)
+                if let axWin = ScopeLock.shared.matchingAXWindow(in: root, scope: s) {
+                    _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                    _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                }
+            }
+            return
+        }
         guard !bundleID.isEmpty,
               let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) else { return }
         app.activate()
+    }
+
+    static func isElementEnabled(_ el: AXUIElement?) -> Bool {
+        guard let el = el else { return true }
+        var ref: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &ref) == .success,
+           let flag = ref as? Bool {
+            return flag
+        }
+        return true
+    }
+
+    private static func verifyTargetStillFrontmost(_ expectedPID: pid_t?) -> Bool {
+        guard let expected = expectedPID else { return true }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == expected
     }
 
     static func execute(_ action: AgentAction,
@@ -90,6 +117,20 @@ enum ActionRunner {
                         abortCheck: @escaping () -> Bool,
                         completion: @escaping (Bool) -> Void) {
         guard !AgentModel.shared.stopped && !abortCheck() else { completion(false); return }
+        let targetPID: pid_t? = ScopeLock.shared.current != nil
+            ? (appBundleID.isEmpty ? ScopeLock.shared.current?.pid : NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == appBundleID })?.processIdentifier)
+            : nil
+        let scopeCheck = ScopeLock.shared.validateAction(action, targetAppPID: targetPID)
+        guard scopeCheck.ok else { completion(false); return }
+        if action.kind == .click || action.kind == .doubleClick || action.kind == .type {
+            guard isElementEnabled(element) else { completion(false); return }
+        }
+        if action.kind == .key {
+            let norm = action.text.lowercased().split(whereSeparator: { $0 == "+" || $0 == " " || $0 == "-" }).map(String.init).joined(separator: "+")
+            if (norm == "cmd+v" || norm == "command+v") && !Guard.validateClipboardPaste().ok {
+                completion(false); return
+            }
+        }
         switch action.kind {
         case .click:
             click(element, at: action.point, app: appBundleID)
@@ -111,8 +152,7 @@ enum ActionRunner {
         case .type:
             typeText(action.text, into: element, at: action.point, app: appBundleID, completion: completion)
         case .key:
-            pressKey(action.text, app: appBundleID)
-            completion(true)
+            completion(pressKey(action.text, app: appBundleID))
         case .wait:
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
                 completion(!AgentModel.shared.stopped && !abortCheck())
@@ -212,18 +252,22 @@ enum ActionRunner {
 
     static func typeText(_ text: String, into el: AXUIElement?, at p: CGPoint?, app bundleID: String, completion: @escaping (Bool) -> Void) {
         activateApp(bundleID)
+        let expectedPID: pid_t? = ScopeLock.shared.current?.pid
+            ?? (bundleID.isEmpty ? nil : NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })?.processIdentifier)
         if let el = el {
             _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
         if let p = p {
             click(el, at: p, app: bundleID)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (p != nil ? 0.09 : 0.02)) {
-            guard !AgentModel.shared.stopped, let src = CGEventSource(stateID: .hidSystemState) else { completion(false); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (p != nil ? 0.09 : 0.03)) {
+            guard !AgentModel.shared.stopped,
+                  verifyTargetStillFrontmost(expectedPID),
+                  let src = CGEventSource(stateID: .hidSystemState) else { completion(false); return }
             let utf16 = Array(text.utf16)
             var idx = 0
             while idx < utf16.count {
-                if AgentModel.shared.stopped { completion(false); return }
+                if AgentModel.shared.stopped || !verifyTargetStillFrontmost(expectedPID) { completion(false); return }
                 let end = min(idx + 16, utf16.count)
                 var chunk = Array(utf16[idx..<end])
                 if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
@@ -240,8 +284,15 @@ enum ActionRunner {
         }
     }
 
-    static func pressKey(_ combo: String, app bundleID: String) {
+    @discardableResult
+    static func pressKey(_ combo: String, app bundleID: String) -> Bool {
         activateApp(bundleID)
+        let expectedPID: pid_t? = ScopeLock.shared.current?.pid
+            ?? (bundleID.isEmpty ? nil : NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })?.processIdentifier)
+        if expectedPID != nil && !verifyTargetStillFrontmost(expectedPID) {
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        guard verifyTargetStillFrontmost(expectedPID) else { return false }
         let parts = combo.lowercased().split(whereSeparator: { $0 == "+" || $0 == " " || $0 == "-" }).map(String.init)
         var flags: CGEventFlags = []
         var keyToken = ""
@@ -254,14 +305,16 @@ enum ActionRunner {
             default: keyToken = p
             }
         }
-        guard let code = keyCode(for: keyToken), let src = CGEventSource(stateID: .hidSystemState) else { return }
+        guard let code = keyCode(for: keyToken), let src = CGEventSource(stateID: .hidSystemState) else { return false }
         if let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
            let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
             down.flags = flags
             up.flags = flags
             post(down)
             post(up)
+            return true
         }
+        return false
     }
 
     private static func keyCode(for token: String) -> CGKeyCode? {

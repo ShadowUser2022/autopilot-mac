@@ -93,6 +93,9 @@ final class TaskRunner {
               var el = found else { return }
         let pid = AX.pid(el)
         if pid == getpid() { return }                                   // our own Finish/Stop buttons
+        if let s = ScopeLock.shared.current {
+            guard pid == s.pid, ScopeLock.shared.validatePoint(pt, scope: s).ok else { return }
+        }
         // climb to the nearest parent that has a visible label (text inside a button -> the button)
         var chosen = el
         for _ in 0..<4 {
@@ -148,11 +151,27 @@ final class TaskRunner {
         guard token == runToken else { return }
         guard i < task.steps.count else { agent.voice = .idle; return note("Done: “\(task.name)”") }
         let s = task.steps[i]
+        if let lock = ScopeLock.shared.current {
+            guard ScopeLock.shared.isTargetAlive(lock) else {
+                agent.voice = .idle
+                return note("Blocked: locked target “\(lock.shortTitle)” is closed.", 5)
+            }
+            let lockedBundle = NSRunningApplication(processIdentifier: lock.pid)?.bundleIdentifier ?? lock.bundleID
+            let sameBundle = !lockedBundle.isEmpty && s.bundleID == lockedBundle
+            guard sameBundle || ScopeLock.shared.matchesLockedApp(s.appName, scope: lock) else {
+                agent.voice = .idle
+                return note("Blocked by Scope Lock: step targets \(s.appName), locked to \(lock.shortTitle).", 5)
+            }
+        }
         let real = agent.allowRealClicks
         let found = locate(s)
         let target = found?.frame.map { CGPoint(x: $0.midX, y: $0.midY) } ?? CGPoint(x: s.x, y: s.y)
         if found == nil && !s.title.isEmpty {
             return note("Step \(i + 1): could not find “\(s.title)” in \(s.appName). Stopped.", 6)
+        }
+        if !ScopeLock.shared.validatePoint(target).ok {
+            agent.voice = .idle
+            return note("Blocked by Scope Lock: step outside \(ScopeLock.shared.current?.shortTitle ?? "locked window").", 5)
         }
         agent.pointCursor(target)
         let what = s.title.isEmpty ? "click (by position)" : "click “\(s.title)”"
@@ -170,10 +189,22 @@ final class TaskRunner {
 
     // MARK: find + click
     private func locate(_ s: TaskStep) -> (element: AXUIElement, frame: CGRect?)? {
-        guard !s.title.isEmpty || !s.identifier.isEmpty,
-              let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == s.bundleID }) else { return nil }
-        let root = AXUIElementCreateApplication(app.processIdentifier)
-        var queue = [root], idx = 0, seen = 0
+        guard !s.title.isEmpty || !s.identifier.isEmpty else { return nil }
+        let startElement: AXUIElement
+        if let lock = ScopeLock.shared.current {
+            guard let app = NSRunningApplication(processIdentifier: lock.pid) else { return nil }
+            let appRoot = AXUIElementCreateApplication(app.processIdentifier)
+            if lock.mode == .window {
+                guard let axWin = ScopeLock.shared.matchingAXWindow(in: appRoot, scope: lock) else { return nil }
+                startElement = axWin
+            } else {
+                startElement = appRoot
+            }
+        } else {
+            guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == s.bundleID }) else { return nil }
+            startElement = AXUIElementCreateApplication(app.processIdentifier)
+        }
+        var queue = [startElement], idx = 0, seen = 0
         var best: (AXUIElement, CGRect?, CGFloat)?
         while idx < queue.count && seen < 4000 {
             let el = queue[idx]; idx += 1; seen += 1
@@ -190,7 +221,12 @@ final class TaskRunner {
     }
 
     func click(_ el: AXUIElement?, at p: CGPoint, app bundleID: String) {
-        NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })?.activate()
+        guard ScopeLock.shared.validatePoint(p).ok else { return }
+        if let s = ScopeLock.shared.current {
+            NSRunningApplication(processIdentifier: s.pid)?.activate(options: [.activateIgnoringOtherApps])
+        } else {
+            NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })?.activate()
+        }
         if let el = el, AXUIElementPerformAction(el, kAXPressAction as CFString) == .success { return }
         let src = CGEventSource(stateID: .hidSystemState)
         for type in [CGEventType.leftMouseDown, .leftMouseUp] {

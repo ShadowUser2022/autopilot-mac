@@ -5,6 +5,7 @@ Two-way bridge & MCP stdio server for Autopilot Mac (127.0.0.1:8765).
 CLI usage:
   python3 scripts/autopilot_mcp.py status
   python3 scripts/autopilot_mcp.py selftest
+  python3 scripts/autopilot_mcp.py scope status|pick|lock_front|unlock
   python3 scripts/autopilot_mcp.py observe [app_name]
   python3 scripts/autopilot_mcp.py som [--out /path/to/som.jpg] [--no-overlay] [--app AppName]
   python3 scripts/autopilot_mcp.py annotate '{"pick":2,"text":"Click File","seconds":6}'
@@ -195,6 +196,19 @@ MCP_TOOLS = [
         "description": "Immediately stop Autopilot Mac, clear overlays, and hide the cursor.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
+    {
+        "name": "autopilot_scope",
+        "description": "Inspect, lock, or unlock Autopilot's window/app scope boundary (including macOS native SCContentSharingPicker purple window-sharing indicator).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "pick", "lock_front", "lock_app", "unlock"]},
+                "app": {"type": "string", "description": "App name when action is 'lock_app'"},
+                "window": {"type": "string", "description": "Optional window title substring when action is 'lock_app'"},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -236,6 +250,10 @@ def handle_mcp_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         return send_cmd(payload, timeout=240.0)
     if name == "autopilot_stop":
         return send_cmd({"cmd": "stop"})
+    if name == "autopilot_scope":
+        payload = dict(args)
+        payload["cmd"] = "scope"
+        return send_cmd(payload)
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
 
@@ -332,6 +350,18 @@ def main() -> int:
         res = send_cmd(payload)
     elif cmd in ("status", "ping", "stop", "resume", "selftest"):
         res = send_cmd({"cmd": "ping" if cmd == "status" else cmd})
+    elif cmd == "scope":
+        if len(args) < 2:
+            res = send_cmd({"cmd": "scope", "action": "status"})
+        elif args[1].startswith("{"):
+            payload = json.loads(args[1])
+            payload["cmd"] = "scope"
+            res = send_cmd(payload)
+        else:
+            payload = {"cmd": "scope", "action": args[1]}
+            if len(args) > 2:
+                payload["app"] = " ".join(args[2:]).strip()
+            res = send_cmd(payload)
     elif cmd in ("goal", "steer"):
         text = " ".join(args[1:]).strip()
         if not text:

@@ -48,16 +48,15 @@ final class Journal: ObservableObject {
 
     // MARK: reading (behind Touch ID)
     func unlock() {
-        let ctx = LAContext()
-        var err: NSError?
-        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
-            message = "This Mac cannot ask for Touch ID or a password."; return
-        }
-        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Show your Autopilot history") { ok, _ in
-            DispatchQueue.main.async {
-                guard ok else { self.message = "Not unlocked."; return }
-                self.message = ""; self.unlocked = true; self.reload(); self.armLock()
+        Biometric.require(reason: "view Autopilot history") { [weak self] ok in
+            guard let self = self else { return }
+            guard ok else {
+                self.message = Biometric.strictOnly && !Biometric.isTouchIDAvailable
+                    ? "Touch ID is unavailable (Mac password fallback is disabled)."
+                    : "Not unlocked."
+                return
             }
+            self.message = ""; self.unlocked = true; self.reload(); self.armLock()
         }
     }
 

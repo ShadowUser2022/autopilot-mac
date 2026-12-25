@@ -2,6 +2,23 @@ import AppKit
 import SwiftUI
 import Combine
 
+struct AppAccessPrompt: Equatable {
+    var appName: String
+    var isDefaultApp: Bool
+    let isManualPicker: Bool
+    var remainingSeconds: Int
+    var totalSeconds: Int
+    var makeDefault: Bool = false
+    var graceSeconds: Int = 0
+}
+
+enum AccessGateDecision: Equatable {
+    case allowImmediately
+    case promptAutoAllow(appName: String, seconds: Int)
+    case promptRequireTouchID(appName: String, timeoutSeconds: Int)
+    case deny(String)
+}
+
 /// Owns the overlay, the second cursor and the local control server.
 /// STOP is the emergency brake: cancels everything pending, hides the cursor and
 /// refuses new commands until you press Resume.
@@ -110,13 +127,433 @@ final class AgentModel: ObservableObject {
             }
         }
     }
+    @Published var strictTouchID: Bool = {
+        if UserDefaults.standard.object(forKey: "strictTouchID") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "strictTouchID")
+    }() {
+        didSet {
+            UserDefaults.standard.set(strictTouchID, forKey: "strictTouchID")
+            SharedConfig.set("strict_touch_id", strictTouchID ? "true" : "false")
+        }
+    }
+    @Published var touchIDPromptActive: Bool = false
+    @Published var touchIDGraceChoice: Int = 0
+    @Published var touchIDGraceRemaining: Int = 0
+    @Published var defaultSafariOnly: Bool = {
+        if UserDefaults.standard.object(forKey: "defaultSafariOnly") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "defaultSafariOnly")
+    }() {
+        didSet { UserDefaults.standard.set(defaultSafariOnly, forKey: "defaultSafariOnly") }
+    }
+    @Published var defaultAllowedApp: String = {
+        let saved = UserDefaults.standard.string(forKey: "defaultAllowedApp")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return saved.isEmpty ? "Safari" : saved
+    }() {
+        didSet { UserDefaults.standard.set(defaultAllowedApp, forKey: "defaultAllowedApp") }
+    }
+    @Published var accessPrompt: AppAccessPrompt? = nil
+    private var accessPromptTimer: Timer?
+    private var accessPromptCompletions: [(Bool, String?) -> Void] = []
+    private var graceCountdownTimer: Timer?
     private var syncingMode = false
+
+    /// Changes execution mode: switching to a safer mode is instant; loosening restrictions requires Touch ID.
+    func requestExecutionMode(_ target: ExecutionMode) {
+        guard target != executionMode else { return }
+        if target.safetyRank >= executionMode.safetyRank {
+            executionMode = target
+            return
+        }
+        Biometric.require(reason: "switch execution mode to \(target.title)") { [weak self] ok in
+            guard let self = self else { return }
+            if ok {
+                self.executionMode = target
+                self.status = "Mode: \(target.title)"
+            } else {
+                self.status = "Touch ID required to change mode"
+            }
+        }
+    }
+
+    /// Toggles strict Touch ID: turning ON is instant; disabling (allowing Mac password fallback) requires Touch ID.
+    func requestStrictTouchID(_ enabled: Bool) {
+        guard enabled != strictTouchID else { return }
+        if enabled {
+            strictTouchID = true
+            return
+        }
+        Biometric.require(reason: "allow Mac password fallback instead of strict Touch ID", allowPasswordFallback: false) { [weak self] ok in
+            guard let self = self else { return }
+            if ok {
+                self.strictTouchID = false
+            } else {
+                self.status = "Touch ID required to weaken biometric security"
+            }
+        }
+    }
+
+    func requestDefaultSafariOnly(_ enabled: Bool) {
+        guard enabled != defaultSafariOnly else { return }
+        if enabled {
+            defaultSafariOnly = true
+            return
+        }
+        Biometric.require(reason: "disable default app access popup gate") { [weak self] ok in
+            guard let self = self else { return }
+            if ok {
+                self.defaultSafariOnly = false
+                self.status = "Default app access gate disabled"
+            } else {
+                self.status = "Touch ID required to disable default app gate"
+            }
+        }
+    }
+
+    func requestDefaultAllowedApp(_ newApp: String) {
+        let clean = newApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty,
+              clean.lowercased() != defaultAllowedApp.lowercased(),
+              !Guard.isNeverApp(bundleID: "", appName: clean) else { return }
+        Biometric.require(reason: "set \(clean) as default allowed app") { [weak self] ok in
+            guard let self = self else { return }
+            if ok {
+                self.defaultAllowedApp = clean
+                self.status = "Default app: \(clean)"
+            } else {
+                self.status = "Touch ID required to change default app"
+            }
+        }
+    }
+
+    func openManualAppAccessPopup() {
+        let work = { [weak self] in
+            guard let self = self, !self.stopped else { return }
+            self.accessPromptTimer?.invalidate()
+            self.accessPromptTimer = nil
+            if self.accessPrompt != nil {
+                self.denyAccessPrompt(reason: "Replaced by manual app picker.")
+            }
+            self.accessPrompt = AppAccessPrompt(
+                appName: self.defaultAllowedApp,
+                isDefaultApp: false,
+                isManualPicker: true,
+                remainingSeconds: 0,
+                totalSeconds: 0,
+                makeDefault: false,
+                graceSeconds: 0
+            )
+            self.refreshBadgeVisibility()
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
+    func availableSelectableApps() -> [String] {
+        var seen = Set<String>()
+        var list: [String] = []
+        func add(_ raw: String) {
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return }
+            let low = name.lowercased()
+            guard low != "autopilot",
+                  !Guard.isNeverApp(bundleID: "", appName: name),
+                  seen.insert(low).inserted else { return }
+            list.append(name)
+        }
+        add(defaultAllowedApp)
+        add("Safari")
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && app.processIdentifier != getpid() {
+            if let name = app.localizedName { add(name) }
+        }
+        let fm = FileManager.default
+        for dir in ["/Applications", "/System/Applications"] {
+            if let items = try? fm.contentsOfDirectory(atPath: dir) {
+                for item in items where item.hasSuffix(".app") {
+                    add(String(item.dropLast(4)))
+                }
+            }
+        }
+        let head = Array(list.prefix(2))
+        let tail = list.dropFirst(2).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        return head + tail
+    }
+
+    func runningTileApps(ensuring requested: String) -> [String] {
+        var seen = Set<String>()
+        var list: [String] = []
+        func add(_ raw: String) {
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return }
+            let low = name.lowercased()
+            guard low != "autopilot",
+                  !Guard.isNeverApp(bundleID: "", appName: name),
+                  seen.insert(low).inserted else { return }
+            list.append(name)
+        }
+        let running = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && $0.processIdentifier != getpid()
+        }
+        if running.contains(where: { Self.matchesAppName($0.localizedName ?? "", defaultAllowedApp) }) {
+            add(defaultAllowedApp)
+        }
+        add(requested)
+        for app in running {
+            if let name = app.localizedName { add(name) }
+        }
+        return list
+    }
+
+    func selectAccessPromptApp(_ appName: String) {
+        let work = { [weak self] in
+            guard let self = self, var prompt = self.accessPrompt else { return }
+            self.accessPromptTimer?.invalidate()
+            self.accessPromptTimer = nil
+            prompt.totalSeconds = 0
+            prompt.remainingSeconds = 0
+            prompt.appName = appName
+            prompt.isDefaultApp = Self.matchesAppName(appName, self.defaultAllowedApp)
+            self.accessPrompt = prompt
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
+    func openWindowPickerFromAccessPrompt() {
+        denyAccessPrompt(reason: "Switched to macOS Window Picker.")
+        _ = ScopeLock.shared.presentSystemPicker()
+    }
+
+    func appIcon(for appName: String) -> NSImage {
+        let q = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let running = NSWorkspace.shared.runningApplications.first(where: {
+            ($0.localizedName ?? "").lowercased() == q || ($0.bundleIdentifier ?? "").lowercased() == q
+        }), let icon = running.icon {
+            return icon
+        }
+        let fm = FileManager.default
+        for dir in ["/Applications", "/System/Applications"] {
+            let p = "\(dir)/\(appName).app"
+            if fm.fileExists(atPath: p) {
+                return NSWorkspace.shared.icon(forFile: p)
+            }
+        }
+        return NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil) ?? NSImage()
+    }
+
+    static func matchesAppName(_ a: String, _ b: String) -> Bool {
+        let la = a.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lb = b.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !la.isEmpty && !lb.isEmpty else { return false }
+        if la == lb { return true }
+        if (la == "safari" || la == "com.apple.safari") && (lb == "safari" || lb == "com.apple.safari") { return true }
+        return false
+    }
+
+    static func evaluateAccessDecision(
+        requestedApp: String?,
+        scope: ScopeTarget?,
+        defaultSafariOnly: Bool,
+        defaultApp: String = "Safari"
+    ) -> AccessGateDecision {
+        if let s = scope {
+            if ScopeLock.shared.matchesLockedApp(requestedApp, scope: s) {
+                return .allowImmediately
+            }
+            return .deny("Blocked by Scope Lock: locked to “\(s.shortTitle)”.")
+        }
+        guard defaultSafariOnly else { return .allowImmediately }
+        let trimmedDefault = defaultApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = trimmedDefault.isEmpty ? "Safari" : trimmedDefault
+        let trimmed = (requestedApp ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetName = trimmed.isEmpty ? fallback : trimmed
+        if Guard.isNeverApp(bundleID: "", appName: targetName) {
+            return .deny("Blocked for safety: “\(targetName)” is a protected app.")
+        }
+        if matchesAppName(targetName, fallback) {
+            return .promptAutoAllow(appName: fallback, seconds: 5)
+        }
+        return .promptRequireTouchID(appName: targetName, timeoutSeconds: 15)
+    }
+
+    func ensureAppAccess(requestedApp: String?, completion: @escaping (Bool, String?) -> Void) {
+        let work = { [weak self] in
+            guard let self = self else { completion(false, "Autopilot unavailable."); return }
+            guard !self.stopped else { completion(false, "Autopilot is stopped."); return }
+            switch Self.evaluateAccessDecision(
+                requestedApp: requestedApp,
+                scope: ScopeLock.shared.current,
+                defaultSafariOnly: self.defaultSafariOnly,
+                defaultApp: self.defaultAllowedApp
+            ) {
+            case .allowImmediately:
+                if let s = ScopeLock.shared.current, !ScopeLock.shared.isTargetAlive(s) {
+                    completion(false, "Locked target “\(s.shortTitle)” is closed or off-screen.")
+                } else {
+                    completion(true, nil)
+                }
+            case .deny(let msg):
+                completion(false, msg)
+            case .promptAutoAllow(let appName, let secs):
+                self.presentAccessPrompt(appName: appName, isDefaultApp: true, seconds: secs, completion: completion)
+            case .promptRequireTouchID(let appName, let secs):
+                self.presentAccessPrompt(appName: appName, isDefaultApp: false, seconds: secs, completion: completion)
+            }
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
+    private func presentAccessPrompt(appName: String, isDefaultApp: Bool, seconds: Int, completion: @escaping (Bool, String?) -> Void) {
+        if let cur = accessPrompt, cur.appName.lowercased() == appName.lowercased() {
+            accessPromptCompletions.append(completion)
+            return
+        }
+        if accessPrompt != nil {
+            denyAccessPrompt(reason: "Replaced by a new access request.")
+        }
+        accessPrompt = AppAccessPrompt(
+            appName: appName,
+            isDefaultApp: isDefaultApp,
+            isManualPicker: false,
+            remainingSeconds: seconds,
+            totalSeconds: seconds
+        )
+        accessPromptCompletions = [completion]
+        refreshBadgeVisibility()
+        accessPromptTimer?.invalidate()
+        accessPromptTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
+            DispatchQueue.main.async {
+                guard let self = self, var prompt = self.accessPrompt else { timer.invalidate(); return }
+                prompt.remainingSeconds -= 1
+                if prompt.remainingSeconds <= 0 {
+                    timer.invalidate()
+                    self.accessPromptTimer = nil
+                    if prompt.isDefaultApp {
+                        self.approveAccessPrompt(auto: true)
+                    } else {
+                        self.denyAccessPrompt(reason: "Access to “\(prompt.appName)” timed out (default is \(self.defaultAllowedApp)).")
+                    }
+                } else {
+                    self.accessPrompt = prompt
+                }
+            }
+        }
+    }
+
+    func approveAccessPrompt(auto: Bool, requireTouchID: Bool = false) {
+        let work = { [weak self] in
+            guard let self = self, let prompt = self.accessPrompt else { return }
+            self.accessPromptTimer?.invalidate()
+            self.accessPromptTimer = nil
+
+            func runningMatch(for targetName: String) -> NSRunningApplication? {
+                let running = NSWorkspace.shared.runningApplications.filter {
+                    $0.activationPolicy == .regular && $0.processIdentifier != getpid()
+                }
+                let q = targetName.lowercased()
+                if Self.matchesAppName(targetName, "Safari") {
+                    return running.first {
+                        ($0.bundleIdentifier ?? "").lowercased() == "com.apple.safari"
+                            || ($0.localizedName ?? "").lowercased() == "safari"
+                    }
+                }
+                return running.first { ($0.localizedName ?? "").lowercased() == q }
+                    ?? running.first { ($0.localizedName ?? "").lowercased().hasPrefix(q) }
+                    ?? running.first { ($0.localizedName ?? "").lowercased().contains(q) }
+            }
+
+            func findOrLaunchAndLock(targetName: String, graceSec: Int, setAsDefault: Bool) {
+                func finishWithApp(_ app: NSRunningApplication) {
+                    _ = ScopeLock.shared.lockToPID(app.processIdentifier, preferWindow: false)
+                    let finalName = app.localizedName ?? targetName
+                    if setAsDefault {
+                        self.defaultAllowedApp = finalName
+                    }
+                    if graceSec > 0 {
+                        Biometric.armPublishingGrace(seconds: graceSec, forPID: app.processIdentifier, appName: finalName)
+                    }
+                    Journal.shared.log(
+                        heard: "access_gate",
+                        action: auto ? "auto_allow_5s" : "user_allow",
+                        target: finalName,
+                        result: "locked"
+                    )
+                    let waiters = self.accessPromptCompletions
+                    self.accessPromptCompletions = []
+                    self.accessPrompt = nil
+                    self.refreshBadgeVisibility()
+                    waiters.forEach { $0(true, nil) }
+                }
+
+                if let app = runningMatch(for: targetName) {
+                    finishWithApp(app)
+                    return
+                }
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                proc.arguments = ["-a", targetName]
+                try? proc.run()
+                let deadline = Date().addingTimeInterval(3.5)
+                func poll() {
+                    guard !self.stopped else {
+                        self.denyAccessPrompt(reason: "Autopilot stopped.")
+                        return
+                    }
+                    if let app = runningMatch(for: targetName) {
+                        finishWithApp(app)
+                    } else if Date() >= deadline {
+                        let waiters = self.accessPromptCompletions
+                        self.accessPromptCompletions = []
+                        self.accessPrompt = nil
+                        self.refreshBadgeVisibility()
+                        let err = "Could not launch “\(targetName)”."
+                        self.status = err
+                        waiters.forEach { $0(false, err) }
+                    } else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { poll() }
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { poll() }
+            }
+
+            if prompt.isDefaultApp && !requireTouchID && prompt.graceSeconds == 0 && !prompt.isManualPicker && (prompt.totalSeconds > 0 || auto) {
+                findOrLaunchAndLock(targetName: prompt.appName, graceSec: 0, setAsDefault: prompt.makeDefault)
+            } else {
+                Biometric.require(reason: "allow Autopilot access to \(prompt.appName)") { [weak self] ok in
+                    guard let self = self else { return }
+                    if ok && !self.stopped {
+                        findOrLaunchAndLock(targetName: prompt.appName, graceSec: prompt.graceSeconds, setAsDefault: prompt.makeDefault)
+                    } else {
+                        let reason = prompt.isManualPicker ? "Touch ID declined." : "Touch ID declined for “\(prompt.appName)”."
+                        self.denyAccessPrompt(reason: reason)
+                    }
+                }
+            }
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
+    func denyAccessPrompt(reason: String) {
+        let work = { [weak self] in
+            guard let self = self else { return }
+            self.accessPromptTimer?.invalidate()
+            self.accessPromptTimer = nil
+            let waiters = self.accessPromptCompletions
+            self.accessPromptCompletions = []
+            if self.accessPrompt != nil {
+                self.accessPrompt = nil
+                self.refreshBadgeVisibility()
+            }
+            waiters.forEach { $0(false, reason) }
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
     func enterPressed() {
+        if accessPrompt != nil { approveAccessPrompt(auto: false); return }
         if case .step = voice { TaskRunner.shared.confirmStep() } else if case .answer = voice { voice = .idle } else if case .agentStep = voice { AgentLoop.shared.confirm() } else if case .suggest = voice { if planGoal != nil { VoiceController.shared.approveAll() } else { VoiceController.shared.choose(0) } } else if case .countdown = voice { VoiceController.shared.countdownNow() } else if voice.isConfirm { VoiceController.shared.confirmYes() }
     }
     private var lastEscAt: Date = .distantPast
     private var escGraceWork: DispatchWorkItem?
     func escPressed() {
+        if accessPrompt != nil { denyAccessPrompt(reason: "Access cancelled by user."); return }
         escGraceWork?.cancel(); escGraceWork = nil
         let now = Date()
         if now.timeIntervalSince(lastEscAt) <= 0.5 {
@@ -143,7 +580,15 @@ final class AgentModel: ObservableObject {
     private var hiLayer: CAShapeLayer?
     func highlight(_ f: CGRect) {
         clearHighlight()
-        if let screen = NSScreen.active ?? NSScreen.main { overlay?.sync(to: screen) }
+        if let screen = NSScreen.active ?? NSScreen.main {
+            overlay?.sync(to: screen)
+            if ScopeLock.shared.isLocked {
+                let h0 = NSScreen.screens.first?.frame.height ?? screen.frame.height
+                let scrTopQuartz = h0 - screen.frame.maxY
+                let midGlobal = CGPoint(x: screen.frame.minX + f.midX * screen.frame.width, y: scrTopQuartz + f.midY * screen.frame.height)
+                guard ScopeLock.shared.validatePoint(midGlobal).ok else { return }
+            }
+        }
         guard let host = overlay?.contentView, let layer = host.layer else { return }
         let W = host.bounds.width, H = host.bounds.height
         let r = CGRect(x: f.minX * W, y: (1 - f.maxY) * H, width: f.width * W, height: f.height * H).insetBy(dx: -8, dy: -8)
@@ -182,6 +627,9 @@ final class AgentModel: ObservableObject {
 
     func showSoMOverlay(_ items: [AgentLoop.Item], duration: Double = 4.5) {
         clearSoMOverlay()
+        let allowedItems = ScopeLock.shared.isLocked
+            ? items.filter { ScopeLock.shared.validatePoint(CGPoint(x: $0.frame.midX, y: $0.frame.midY)).ok }
+            : items
         guard let screen = NSScreen.active ?? NSScreen.main else { return }
         overlay?.sync(to: screen)
         guard let host = overlay?.contentView, let rootLayer = host.layer else { return }
@@ -190,7 +638,7 @@ final class AgentModel: ObservableObject {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for (idx, it) in items.enumerated() {
+        for (idx, it) in allowedItems.enumerated() {
             let (scr, local) = ScreenCoords.toOverlay(globalQuartz: it.frame.origin)
             guard scr == screen else { continue }
             let r = CGRect(x: local.x, y: H - local.y - it.frame.height, width: max(4, it.frame.width), height: max(4, it.frame.height))
@@ -259,6 +707,7 @@ final class AgentModel: ObservableObject {
 
     func showCallout(targetGlobalRect: CGRect, text: String, seconds: Double = 6.0) {
         clearCallout()
+        guard ScopeLock.shared.validatePoint(CGPoint(x: targetGlobalRect.midX, y: targetGlobalRect.midY)).ok else { return }
         let (screen, localTopLeft) = ScreenCoords.toOverlay(globalQuartz: targetGlobalRect.origin)
         overlay?.sync(to: screen)
         guard let host = overlay?.contentView, let rootLayer = host.layer else { return }
@@ -426,6 +875,19 @@ final class AgentModel: ObservableObject {
     }
 
     func parkCursor() {
+        if let s = ScopeLock.shared.current {
+            guard let cursor = cursor, let rect = ScopeLock.shared.primaryBounds(for: s) else {
+                self.cursor?.hide(); sync(); return
+            }
+            let safeGlobal = CGPoint(x: rect.midX, y: min(rect.maxY - 20, rect.minY + max(40, rect.height * 0.28)))
+            guard ScopeLock.shared.validatePoint(safeGlobal, scope: s).ok else {
+                cursor.hide(); sync(); return
+            }
+            let (scr, local) = ScreenCoords.toOverlay(globalQuartz: safeGlobal)
+            overlay?.sync(to: scr)
+            cursor.move(to: local)
+            return
+        }
         guard let cursor = cursor, let screen = NSScreen.active ?? NSScreen.main else { return }
         overlay?.sync(to: screen)
         guard let w = overlay?.contentView?.bounds.width else { return }
@@ -467,11 +929,13 @@ final class AgentModel: ObservableObject {
     func refreshTasks() { taskNames = TaskRunner.list() }
     /// Used by task replay and AgentLoop: show the second cursor at a global Quartz screen point.
     func pointCursor(_ p: CGPoint) {
+        guard ScopeLock.shared.validatePoint(p).ok else { return }
         let (screen, local) = ScreenCoords.toOverlay(globalQuartz: p)
         overlay?.sync(to: screen)
         cursor?.move(to: local); sync()
     }
     func rippleCursor(_ p: CGPoint, double: Bool = false) {
+        guard ScopeLock.shared.validatePoint(p).ok else { return }
         let (screen, local) = ScreenCoords.toOverlay(globalQuartz: p)
         overlay?.sync(to: screen)
         if double { cursor?.move(to: local) { [weak self] in self?.cursor?.doubleRipple() } }
@@ -506,10 +970,25 @@ final class AgentModel: ObservableObject {
     private var badge: StopBadge?
     private var hints: HintBar?
     fileprivate var planWin: PlanWindow?
+    fileprivate var accessWin: AccessGateWindow?
     private var bag = Set<AnyCancellable>()
+
+    func refreshBadgeVisibility() {
+        accessWin?.update(visible: accessPrompt != nil && !stopped)
+        guard let b = badge, let h = hints else { return }
+        let active = cursorVisible || voice != .idle || touchIDPromptActive || touchIDGraceRemaining > 0
+        b.update(active: active, stopped: stopped)
+        h.update(active: (cursorVisible || voice != .idle) && !voice.isMessage)
+        GlobalHotKeys.setKeys(
+            enter: (voice.wantsEnter || accessPrompt != nil) && !stopped,
+            esc: (voice.wantsEsc || accessPrompt != nil) && !stopped,
+            digits: voice.isSuggest && !stopped
+        )
+    }
 
     func start() {
         guard cursor == nil, let screen = NSScreen.active ?? NSScreen.main else { return }
+        Biometric.installSafetyObservers()
         let overlay = OverlayWindow(screen: screen)
         overlay.orderFrontRegardless()
         self.overlay = overlay
@@ -523,10 +1002,11 @@ final class AgentModel: ObservableObject {
         let h = HintBar(agent: self); hints = h
         h.anchor = { [weak b] in b?.frame }
         let pw = PlanWindow(agent: self); planWin = pw
+        let aw = AccessGateWindow(agent: self); accessWin = aw
         Publishers.CombineLatest3($cursorVisible, $stopped, $voice)
-            .sink { visible, stopped, voice in DispatchQueue.main.async {
-                b.update(active: visible || voice != .idle, stopped: stopped)
-                h.update(active: (visible || voice != .idle) && !voice.isMessage)
+            .sink { [weak self] _, stopped, voice in DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.refreshBadgeVisibility()
                 if !voice.isSuggest && AgentModel.shared.planGoal != nil { AgentModel.shared.planGoal = nil }
                 AgentModel.shared.planWin?.update(visible: voice.isSuggest && AgentModel.shared.planGoal != nil)
                 AgentModel.shared.applyVoiceFx(voice)
@@ -535,7 +1015,11 @@ final class AgentModel: ObservableObject {
                 switch voice { case .thinking, .answer: keep = true; default: break }
                 if !keep && AgentModel.shared.shot != nil { AgentModel.shared.shot = nil }
                 if !keep || AgentModel.shared.stopped { AgentModel.shared.clearHighlight() }
-                GlobalHotKeys.setKeys(enter: voice.wantsEnter && !stopped, esc: voice.wantsEsc && !stopped, digits: voice.isSuggest && !stopped)   // only while they mean something
+            } }
+            .store(in: &bag)
+        Publishers.CombineLatest3($touchIDPromptActive, $touchIDGraceRemaining, $accessPrompt)
+            .sink { [weak self] _, _, _ in DispatchQueue.main.async {
+                self?.refreshBadgeVisibility()
             } }
             .store(in: &bag)
         GlobalHotKeys.install(
@@ -569,6 +1053,11 @@ final class AgentModel: ObservableObject {
         clearSoMOverlay()
         clearCallout()
         UserYieldMonitor.shared.stop()
+        Biometric.cancelActive()
+        Biometric.revokeGrace()
+        denyAccessPrompt(reason: "Autopilot stopped.")
+        touchIDPromptActive = false
+        touchIDGraceChoice = 0
         cursor?.stopNow()
         AgentLoop.shared.cancel()
         VoiceController.shared.cancelAll()
@@ -605,38 +1094,117 @@ final class AgentModel: ObservableObject {
                     "status": self.status,
                     "stopped": self.stopped,
                     "executionMode": self.executionMode.rawValue,
+                    "strictTouchID": self.strictTouchID,
+                    "touchIDAvailable": Biometric.isTouchIDAvailable,
+                    "publishingGraceSeconds": Biometric.remainingGraceSeconds,
+                    "publishingGraceLabel": Biometric.remainingGraceSeconds > 0 ? Biometric.formattedGrace(Biometric.remainingGraceSeconds) : "",
+                    "defaultSafariOnly": self.defaultSafariOnly,
+                    "defaultAllowedApp": self.defaultAllowedApp,
+                    "accessPromptActive": self.accessPrompt != nil,
                     "brain": Brain.current,
                     "brainDetail": Brain.cloudName,
                     "frontApp": front?.localizedName ?? "",
                     "axTrusted": AX.trusted,
-                    "screenAccess": CGPreflightScreenCaptureAccess()
+                    "screenAccess": CGPreflightScreenCaptureAccess(),
+                    "scopeLock": ScopeLock.shared.statusDict
                 ]))
+            }
+        case "scope":
+            let action = (dict["action"] as? String ?? "status").lowercased()
+            switch action {
+            case "status":
+                reply(Self.jsonLine(["ok": true, "scopeLock": ScopeLock.shared.statusDict]))
+            case "pick":
+                DispatchQueue.main.async {
+                    reply(Self.jsonLine(ScopeLock.shared.presentSystemPicker()))
+                }
+            case "lock_front":
+                DispatchQueue.main.async {
+                    reply(Self.jsonLine(ScopeLock.shared.lockToFrontWindow()))
+                }
+            case "lock_app":
+                let app = dict["app"] as? String ?? ""
+                let win = dict["window"] as? String
+                DispatchQueue.main.async {
+                    reply(Self.jsonLine(ScopeLock.shared.lockToApp(name: app, windowTitleSubstring: win)))
+                }
+            case "lock_pid":
+                let pidVal = (dict["pid"] as? Int32) ?? Int32("\(dict["pid"] ?? "")") ?? 0
+                let preferWin = (dict["prefer_window"] as? Bool) ?? true
+                let win = dict["window"] as? String
+                DispatchQueue.main.async {
+                    reply(Self.jsonLine(ScopeLock.shared.lockToPID(pid_t(pidVal), preferWindow: preferWin, windowTitleSubstring: win)))
+                }
+            case "unlock":
+                DispatchQueue.main.async {
+                    ScopeLock.shared.unlock()
+                    reply(Self.jsonLine(["ok": true, "scopeLock": ScopeLock.shared.statusDict]))
+                }
+            default:
+                reply(Self.jsonLine(["ok": false, "error": "Unknown scope action: \(action)"]))
             }
         case "observe":
             let appName = dict["app"] as? String
-            DispatchQueue.global(qos: .userInitiated).async {
-                let res = AgentLoop.shared.observeFrontApp(appName: appName)
-                reply(Self.jsonLine(res))
+            ensureAppAccess(requestedApp: appName) { [weak self] granted, err in
+                guard let self = self else { return }
+                guard granted else {
+                    reply(Self.jsonLine(["ok": false, "blocked": true, "error": err ?? "Access denied."]))
+                    return
+                }
+                let effectiveApp = (appName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? appName : (self.defaultSafariOnly ? self.defaultAllowedApp : nil)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let res = AgentLoop.shared.observeFrontApp(appName: effectiveApp)
+                    reply(Self.jsonLine(res))
+                }
             }
         case "som":
             let showOverlay = (dict["overlay"] as? Bool) ?? true
             let appName = dict["app"] as? String
-            DispatchQueue.global(qos: .userInitiated).async {
-                let res = AgentLoop.shared.captureSoMPreview(showOverlay: showOverlay, appName: appName)
-                reply(Self.jsonLine(res))
+            ensureAppAccess(requestedApp: appName) { [weak self] granted, err in
+                guard let self = self else { return }
+                guard granted else {
+                    reply(Self.jsonLine(["ok": false, "blocked": true, "error": err ?? "Access denied."]))
+                    return
+                }
+                let effectiveApp = (appName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? appName : (self.defaultSafariOnly ? self.defaultAllowedApp : nil)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let res = AgentLoop.shared.captureSoMPreview(showOverlay: showOverlay, appName: effectiveApp)
+                    reply(Self.jsonLine(res))
+                }
             }
         case "annotate":
-            DispatchQueue.global(qos: .userInitiated).async {
-                let res = AgentLoop.shared.annotateTarget(dict)
-                reply(Self.jsonLine(res))
+            let appName = dict["app"] as? String
+            ensureAppAccess(requestedApp: appName) { granted, err in
+                guard granted else {
+                    reply(Self.jsonLine(["ok": false, "blocked": true, "error": err ?? "Access denied."]))
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let res = AgentLoop.shared.annotateTarget(dict)
+                    reply(Self.jsonLine(res))
+                }
             }
         case "run_task":
-            AgentLoop.shared.runExternalTask(dict) { res in
-                reply(Self.jsonLine(res))
+            let appName = dict["app"] as? String
+            ensureAppAccess(requestedApp: appName) { granted, err in
+                guard granted else {
+                    reply(Self.jsonLine(["ok": false, "blocked": true, "error": err ?? "Access denied."]))
+                    return
+                }
+                AgentLoop.shared.runExternalTask(dict) { res in
+                    reply(Self.jsonLine(res))
+                }
             }
         case "act":
-            AgentLoop.shared.executeExternalAction(dict) { res in
-                reply(Self.jsonLine(res))
+            let appName = dict["app"] as? String
+            ensureAppAccess(requestedApp: appName) { granted, err in
+                guard granted else {
+                    reply(Self.jsonLine(["ok": false, "blocked": true, "error": err ?? "Access denied."]))
+                    return
+                }
+                AgentLoop.shared.executeExternalAction(dict) { res in
+                    reply(Self.jsonLine(res))
+                }
             }
         case "goal":
             let text = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -679,7 +1247,15 @@ final class AgentModel: ObservableObject {
         return s
     }
 
-    private static func runSelfTests() -> [[String: Any]] {
+    static func emitSelfTestAndExit() -> Never {
+        let checks = runSelfTests()
+        let allOK = checks.allSatisfy { ($0["ok"] as? Bool) == true }
+        print(jsonLine(["ok": allOK, "checks": checks]))
+        fflush(stdout)
+        exit(allOK ? 0 : 1)
+    }
+
+    static func runSelfTests() -> [[String: Any]] {
         var out: [[String: Any]] = []
         let s1 = CustomBrainSpec.parse("ollama:qwen2.5vl:7b")
         out.append(["name": "parse_ollama", "ok": s1.isLocalOnly && !s1.needsAPIKey])
@@ -693,7 +1269,125 @@ final class AgentModel: ObservableObject {
         let rRisky = Guard.classifyAction(AgentAction(kind: .click, reason: "click Send"), targetRole: "AXButton", targetLabel: "Send", windowTitle: "Mail")
         let rNever = Guard.classifyAction(AgentAction(kind: .type, text: "secret"), targetRole: "AXSecureTextField", targetLabel: "Password", windowTitle: "Login")
         out.append(["name": "guard_tiers", "ok": rSafe == .safe && rMed == .medium && rRisky == .risky && rNever == .never])
+
+        let fakeScope = ScopeTarget(mode: .window, pid: 4242, bundleID: "com.test.vault", appName: "Chrome", windowTitle: "Vault", windowID: 777)
+        let wDock = ScopeLock.WindowSnapshot(windowID: 19, ownerPID: 667, layer: 20, title: "Dock", bounds: CGRect(x: 0, y: 0, width: 1800, height: 1169), alpha: 1.0, ownerName: "Dock")
+        let wMenubar = ScopeLock.WindowSnapshot(windowID: 11, ownerPID: 411, layer: 24, title: "Menubar", bounds: CGRect(x: 0, y: 0, width: 1800, height: 39), alpha: 1.0, ownerName: "Window Server")
+        let wOverlapForeign = ScopeLock.WindowSnapshot(windowID: 901, ownerPID: 9999, layer: 0, title: "Popup", bounds: CGRect(x: 120, y: 120, width: 80, height: 80), alpha: 1.0)
+        let wLocked = ScopeLock.WindowSnapshot(windowID: 777, ownerPID: 4242, layer: 0, title: "Vault", bounds: CGRect(x: 100, y: 100, width: 500, height: 400), alpha: 1.0)
+        let wOtherSameApp = ScopeLock.WindowSnapshot(windowID: 778, ownerPID: 4242, layer: 0, title: "Personal", bounds: CGRect(x: 650, y: 100, width: 500, height: 400), alpha: 1.0)
+        let wins = [wDock, wMenubar, wOverlapForeign, wLocked, wOtherSameApp]
+
+        let c1 = ScopeLock.shared.validateAction(AgentAction(kind: .click, point: CGPoint(x: 350, y: 300)), targetAppPID: 4242, scope: fakeScope, windowList: wins).ok
+        let c2 = !ScopeLock.shared.validateAction(AgentAction(kind: .click, point: CGPoint(x: 150, y: 150)), targetAppPID: 4242, scope: fakeScope, windowList: wins).ok
+        let c3 = !ScopeLock.shared.validateAction(AgentAction(kind: .click, point: CGPoint(x: 750, y: 200)), targetAppPID: 4242, scope: fakeScope, windowList: wins).ok
+        let c4 = !ScopeLock.shared.validateAction(AgentAction(kind: .click, point: CGPoint(x: 50, y: 50)), targetAppPID: 4242, scope: fakeScope, windowList: wins).ok
+        let c5 = !ScopeLock.shared.validateAction(AgentAction(kind: .key, text: "cmd+tab"), targetAppPID: 4242, scope: fakeScope, windowList: wins).ok
+            && !ScopeLock.shared.validateAction(AgentAction(kind: .key, text: "cmd+q"), targetAppPID: 4242, scope: fakeScope, windowList: wins).ok
+        let c6 = !ScopeLock.shared.validateAction(AgentAction(kind: .click, point: CGPoint(x: 350, y: 300)), targetAppPID: 9999, scope: fakeScope, windowList: wins).ok
+        out.append(["name": "scope_window_fence", "ok": c1 && c2 && c3 && c4 && c5 && c6])
+
+        let appScope = ScopeTarget(mode: .app, pid: 5555, bundleID: "com.apple.Safari", appName: "Safari", windowTitle: "", windowID: nil)
+        let wTgFront = ScopeLock.WindowSnapshot(windowID: 13, ownerPID: 7777, layer: 0, title: "Telegram", bounds: CGRect(x: 150, y: 150, width: 100, height: 100), alpha: 1.0)
+        let wSaf1 = ScopeLock.WindowSnapshot(windowID: 10, ownerPID: 5555, layer: 0, title: "Safari 1", bounds: CGRect(x: 100, y: 100, width: 600, height: 500), alpha: 1.0)
+        let wSaf2 = ScopeLock.WindowSnapshot(windowID: 11, ownerPID: 5555, layer: 0, title: "Safari 2", bounds: CGRect(x: 750, y: 100, width: 500, height: 500), alpha: 1.0)
+        let wFinder = ScopeLock.WindowSnapshot(windowID: 12, ownerPID: 6666, layer: 0, title: "Finder", bounds: CGRect(x: 1300, y: 100, width: 400, height: 400), alpha: 1.0)
+        let appWins = [wDock, wMenubar, wTgFront, wSaf1, wSaf2, wFinder]
+
+        let a1 = ScopeLock.shared.validateAction(AgentAction(kind: .click, point: CGPoint(x: 400, y: 300)), targetAppPID: 5555, scope: appScope, windowList: appWins).ok
+        let a2 = ScopeLock.shared.validateAction(AgentAction(kind: .click, point: CGPoint(x: 900, y: 300)), targetAppPID: 5555, scope: appScope, windowList: appWins).ok
+        let a3 = !ScopeLock.shared.validateAction(AgentAction(kind: .click, point: CGPoint(x: 1400, y: 300)), targetAppPID: 5555, scope: appScope, windowList: appWins).ok
+        let a4 = !ScopeLock.shared.validateAction(AgentAction(kind: .click, point: CGPoint(x: 180, y: 180)), targetAppPID: 5555, scope: appScope, windowList: appWins).ok
+
+        let wPopup = ScopeLock.WindowSnapshot(windowID: 801, ownerPID: 5048, layer: 0, title: "Translate this page?", bounds: CGRect(x: 900, y: 120, width: 240, height: 90), alpha: 1.0)
+        let wMain = ScopeLock.WindowSnapshot(windowID: 802, ownerPID: 5048, layer: 0, title: "YouTube Studio", bounds: CGRect(x: 100, y: 80, width: 1200, height: 800), alpha: 1.0)
+        let pickedMain = ScopeLock.pickMainWindow(from: [wPopup, wMain])?.windowID == 802
+        out.append(["name": "scope_app_and_popup_filter", "ok": a1 && a2 && a3 && a4 && pickedMain])
+
+        let authBlocked = SafariBridge.isAuthOrSensitiveURL("https://accounts.google.com/signin/v2")
+            && SafariBridge.isAuthOrSensitiveURL("https://checkout.stripe.com/pay")
+            && !SafariBridge.isAuthOrSensitiveURL("https://studio.youtube.com/channel/UC123/videos")
+        let jsonSafe = SafariBridge.jsonLiteral("a\");alert(1);//") == "\"a\\\");alert(1);//\""
+        let inAppBehindOK = ScopeLock.shared.validateInAppBounds(CGPoint(x: 180, y: 180), targetAppPID: 5555, scope: appScope, windowList: appWins).ok
+        let physicalBehindBlocked = !ScopeLock.shared.validateAction(AgentAction(kind: .click, point: CGPoint(x: 180, y: 180)), targetAppPID: 5555, scope: appScope, windowList: appWins).ok
+        let outsideFinderBlocked = !ScopeLock.shared.validateInAppBounds(CGPoint(x: 1400, y: 300), targetAppPID: 5555, scope: appScope, windowList: appWins).ok
+        out.append(["name": "safari_js_bridge_guards", "ok": authBlocked && jsonSafe && inAppBehindOK && physicalBehindBlocked && outsideFinderBlocked])
+
+        let d1 = Guard.containsRestrictedPath("~/.ssh/id_ed25519")
+        let d2 = Guard.containsRestrictedPath("/Users/tolik/Library/Keychains/login.keychain-db")
+        let d3 = Guard.containsRestrictedPath("/Users/tolik/Library/Application Support/Google/Chrome/Default/Cookies")
+        let d4 = !Guard.containsRestrictedPath("/Users/tolik/Projects/video/thumbnail.png")
+            && !Guard.containsRestrictedPath("/Users/tolik/Projects/environment.png")
+        let d5 = Guard.classifyAction(AgentAction(kind: .type, text: "~/.ssh/id_rsa"), targetRole: "AXTextField", targetLabel: "Go to Folder", windowTitle: "Open") == .never
+        let d6 = Guard.classifyAction(AgentAction(kind: .click, reason: "click"), targetRole: "AXButton", targetLabel: "Allow", windowTitle: "Privacy & Security", appBundleID: "com.apple.systempreferences", appName: "System Settings") == .never
+        let d7 = Guard.classifyAction(AgentAction(kind: .click, reason: "click"), targetRole: "AXButton", targetLabel: "Open", windowTitle: "Passwords", appBundleID: "com.apple.keychainaccess", appName: "Keychain Access") == .never
+        let d8 = Guard.classifyAction(AgentAction(kind: .type, text: "echo hi"), targetRole: "AXTextArea", targetLabel: "Shell", windowTitle: "zsh", appBundleID: "com.apple.Terminal", appName: "Terminal") == .risky
+        out.append(["name": "system_wide_defenses", "ok": d1 && d2 && d3 && d4 && d5 && d6 && d7 && d8])
+
+        // 11. Publishing grace & upload file-dialog safety guards
+        let pubAct = AgentAction(kind: .click, point: CGPoint(x: 100, y: 100), text: "", reason: "Publish video")
+        let delAct = AgentAction(kind: .click, point: CGPoint(x: 100, y: 100), text: "", reason: "Delete video")
+        let rightClickFile = AgentAction(kind: .rightClick, point: CGPoint(x: 100, y: 100), text: "", reason: "Context menu")
+        let pdfUpload = AgentAction(kind: .type, point: nil, text: "/Users/tolik/Desktop/secret.pdf", reason: "Select file")
+        let mp4Upload = AgentAction(kind: .type, point: nil, text: "/Users/tolik/Movies/cut.mp4", reason: "Select file")
+        let gracePubOK = Guard.canUsePublishingGrace(pubAct, targetLabel: "Publish", windowTitle: "YouTube Studio", appBundleID: "com.apple.Safari")
+        let graceDelBlocked = !Guard.canUsePublishingGrace(delAct, targetLabel: "Delete", windowTitle: "YouTube Studio", appBundleID: "com.apple.Safari")
+        let graceTermBlocked = !Guard.canUsePublishingGrace(pubAct, targetLabel: "Run", windowTitle: "zsh", appBundleID: "com.apple.Terminal")
+        let dialogRightBlocked = Guard.classifyAction(rightClickFile, targetRole: "AXOutline", targetLabel: "cut.mp4", windowTitle: "Open", appBundleID: "com.apple.Safari", appName: "Safari", isInsideFileDialog: true) == .never
+        let dialogPdfRisky = Guard.classifyAction(pdfUpload, targetRole: "AXTextField", targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", appName: "Safari", isInsideFileDialog: true) == .risky
+        let dialogPdfNoGrace = !Guard.canUsePublishingGrace(pdfUpload, targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", isInsideFileDialog: true)
+        let dialogMp4Medium = Guard.classifyAction(mp4Upload, targetRole: "AXTextField", targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", appName: "Safari", isInsideFileDialog: true) == .medium
+        let graceLabelOK = Biometric.formattedGrace(3600) == "60м" && Biometric.formattedGrace(45) == "45с" && Guard.isNeverApp(bundleID: "", appName: "Keychain Access")
+        out.append(["name": "publishing_grace_and_upload_guard", "ok": gracePubOK && graceDelBlocked && graceTermBlocked && dialogRightBlocked && dialogPdfRisky && dialogPdfNoGrace && dialogMp4Medium && graceLabelOK])
+
+        // 10. Default app + 5s access policy
+        let safariScope = ScopeTarget(mode: .app, pid: 2359, bundleID: "com.apple.Safari", appName: "Safari", windowTitle: "", windowID: nil)
+        let pol1 = AgentModel.evaluateAccessDecision(requestedApp: nil, scope: nil, defaultSafariOnly: true, defaultApp: "Safari") == .promptAutoAllow(appName: "Safari", seconds: 5)
+        let pol2 = AgentModel.evaluateAccessDecision(requestedApp: nil, scope: nil, defaultSafariOnly: true, defaultApp: "Final Cut Pro") == .promptAutoAllow(appName: "Final Cut Pro", seconds: 5)
+        let pol3 = AgentModel.evaluateAccessDecision(requestedApp: "Final Cut Pro", scope: nil, defaultSafariOnly: true, defaultApp: "Final Cut Pro") == .promptAutoAllow(appName: "Final Cut Pro", seconds: 5)
+        let pol4 = AgentModel.evaluateAccessDecision(requestedApp: "Notes", scope: nil, defaultSafariOnly: true, defaultApp: "Safari") == .promptRequireTouchID(appName: "Notes", timeoutSeconds: 15)
+        let pol5: Bool = {
+            if case .deny = AgentModel.evaluateAccessDecision(requestedApp: "Keychain Access", scope: nil, defaultSafariOnly: true, defaultApp: "Safari") { return true }
+            return false
+        }()
+        let pol6 = AgentModel.evaluateAccessDecision(requestedApp: "Safari", scope: safariScope, defaultSafariOnly: true, defaultApp: "Safari") == .allowImmediately
+        let pol7: Bool = {
+            if case .deny = AgentModel.evaluateAccessDecision(requestedApp: "Notes", scope: safariScope, defaultSafariOnly: true, defaultApp: "Safari") { return true }
+            return false
+        }()
+        out.append(["name": "safari_default_access_policy", "ok": pol1 && pol2 && pol3 && pol4 && pol5 && pol6 && pol7])
         return out
+    }
+
+    func startGraceCountdown() {
+        graceCountdownTimer?.invalidate()
+        touchIDGraceRemaining = Biometric.remainingGraceSeconds
+        guard touchIDGraceRemaining > 0 else { return }
+        graceCountdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
+            DispatchQueue.main.async {
+                let rem = Biometric.remainingGraceSeconds
+                self?.touchIDGraceRemaining = rem
+                if rem <= 0 {
+                    timer.invalidate()
+                    self?.graceCountdownTimer = nil
+                }
+            }
+        }
+    }
+
+    func requestTimedPublishingGrace(seconds: Int) {
+        let targetApp = ScopeLock.shared.current.flatMap { NSRunningApplication(processIdentifier: $0.pid) }
+            ?? NSWorkspace.shared.frontmostApplication
+        guard let app = targetApp else {
+            status = "No active target app for Touch ID grace"
+            return
+        }
+        let name = app.localizedName ?? "App"
+        Biometric.require(reason: "enable \(seconds)s publishing grace for \(name)", forPID: app.processIdentifier, graceSeconds: { seconds }) { [weak self] ok in
+            if ok {
+                self?.status = "Touch ID grace active (\(seconds)s) for \(name)"
+            }
+        }
     }
 
     // MARK: commands from the brain: move X Y | click X Y | show | hide | stop | resume | status
@@ -708,13 +1402,20 @@ final class AgentModel: ObservableObject {
         if stopped { return "stopped" }          // refuse everything while stopped
         switch cmd {
         case "move" where p.count == 3:
-            if let x = Double(p[1]), let y = Double(p[2]) { status = "Moving to (\(Int(x)), \(Int(y)))"; cursor?.move(to: CGPoint(x: x, y: y)); idleSoon() }
+            if let x = Double(p[1]), let y = Double(p[2]) {
+                guard ScopeLock.shared.validatePoint(CGPoint(x: x, y: y)).ok else { return "blocked: outside locked scope" }
+                status = "Moving to (\(Int(x)), \(Int(y)))"; cursor?.move(to: CGPoint(x: x, y: y)); idleSoon()
+            }
         case "click" where p.count == 3:
-            if let x = Double(p[1]), let y = Double(p[2]) { status = "Click at (\(Int(x)), \(Int(y)))"; cursor?.click(at: CGPoint(x: x, y: y)); idleSoon() }
+            if let x = Double(p[1]), let y = Double(p[2]) {
+                guard ScopeLock.shared.validatePoint(CGPoint(x: x, y: y)).ok else { return "blocked: outside locked scope" }
+                status = "Click at (\(Int(x)), \(Int(y)))"; cursor?.click(at: CGPoint(x: x, y: y)); idleSoon()
+            }
         case "fx" where p.count == 2:     // preview an effect: fx listening|thinking|ask|ok|fail|none
             let modes: [String: AgentCursor.Mode] = ["listening": .listening, "thinking": .thinking, "ask": .ask, "ok": .ok, "fail": .fail, "none": .none]
             if let m = modes[p[1]] { cursor?.show(); cursor?.setMode(m) }
         case "dock" where p.count >= 2:   // test: glide to an app's Dock icon (no action afterwards). Replies with the reason if it cannot.
+            if let s = ScopeLock.shared.current { return "blocked: locked to \(s.shortTitle)" }
             let name = p.dropFirst().joined(separator: " ")
             return DockLaunch.glide(to: name, status: "Test: \(name) in the Dock", then: { _ in VoiceController.shared.say("Test done", seconds: 2) }) ? "ok" : "no: \(DockLaunch.lastFailure)"
         case "show": cursor?.show()
@@ -740,6 +1441,7 @@ final class AgentModel: ObservableObject {
     }
 
     func demo() {
+        if let s = ScopeLock.shared.current { status = "Blocked: locked to \(s.shortTitle)"; return }
         guard !stopped, let f = NSScreen.main?.frame else { return }
         let stops: [(Double, Double)] = [(0.2, 0.25), (0.75, 0.3), (0.7, 0.75), (0.25, 0.7), (0.5, 0.5)]
         for (i, s) in stops.enumerated() {

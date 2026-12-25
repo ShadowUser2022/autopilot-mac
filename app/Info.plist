@@ -5,4 +5,5 @@
 <key>CFBundleName</key><string>AutopilotMac</string>
 <key>NSMicrophoneUsageDescription</key><string>Autopilot listens only while you hold the talk hotkey. Speech is transcribed locally by Whisper.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Autopilot can use Apple on-device speech recognition to understand your voice commands. Audio stays on this Mac.</string>
+<key>NSAppleEventsUsageDescription</key><string>Autopilot uses Apple Events to inspect and operate web elements in Safari in the background without moving your physical mouse.</string>
 </dict></plist>

@@ -129,6 +129,24 @@ struct StopBadgeView: View {
                 } else if case .message = agent.voice {
                     EmptyView()
                 } else {
+                    if agent.touchIDPromptActive {
+                        pill("1 раз", agent.touchIDGraceChoice == 0 ? .blue : .secondary) {
+                            agent.touchIDGraceChoice = 0
+                        }
+                        pill("+15с", agent.touchIDGraceChoice == 15 ? .blue : .secondary) {
+                            agent.touchIDGraceChoice = 15
+                        }
+                        pill("+1м", agent.touchIDGraceChoice == 60 ? .blue : .secondary) {
+                            agent.touchIDGraceChoice = 60
+                        }
+                        pill("+1ч", agent.touchIDGraceChoice == 3600 ? .blue : .secondary) {
+                            agent.touchIDGraceChoice = 3600
+                        }
+                    } else if agent.touchIDGraceRemaining > 0 {
+                        pill("Touch ID \(Biometric.formattedGrace(agent.touchIDGraceRemaining)) ×", .green) {
+                            Biometric.revokeGrace()
+                        }
+                    }
                     pill("Stop  \(agent.stopKey.label)", .red) { agent.stop() }
                 }
             }
@@ -575,6 +593,193 @@ final class PlanWindow {
                 self.panel.setFrameOrigin(CGPoint(x: v.midX - f.width / 2, y: v.midY - f.height / 2 + 40))
                 self.panel.orderFrontRegardless()
             }
+        }
+    }
+}
+
+struct AccessGateView: View {
+    @ObservedObject var agent: AgentModel
+
+    private var tileColumns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
+    }
+
+    @ViewBuilder private func tileGrid(for prompt: AppAccessPrompt, apps: [String]) -> some View {
+        LazyVGrid(columns: tileColumns, spacing: 10) {
+            ForEach(apps, id: \.self) { appName in
+                let selected = AgentModel.matchesAppName(appName, prompt.appName)
+                let isDef = AgentModel.matchesAppName(appName, agent.defaultAllowedApp)
+                let accent: Color = (selected && prompt.isDefaultApp && prompt.totalSeconds > 0) ? .green : (selected ? .blue : .clear)
+                Button {
+                    agent.selectAccessPromptApp(appName)
+                } label: {
+                    VStack(spacing: 6) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(nsImage: agent.appIcon(for: appName))
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: 36, height: 36)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            if isDef {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .offset(x: 5, y: -4)
+                            }
+                        }
+                        Text(appName)
+                            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .padding(.horizontal, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(selected ? accent.opacity(0.16) : Color.primary.opacity(0.06))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(selected ? accent.opacity(0.85) : Color.primary.opacity(0.08), lineWidth: selected ? 1.5 : 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    var body: some View {
+        if let prompt = agent.accessPrompt, !agent.stopped {
+            let apps = agent.runningTileApps(ensuring: prompt.appName)
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Разрешить Autopilot доступ к программе")
+                        .font(.system(size: 15, weight: .semibold))
+                    if prompt.isDefaultApp && prompt.totalSeconds > 0 {
+                        Text("По умолчанию «\(prompt.appName)» · продолжение через \(prompt.remainingSeconds)с")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else if prompt.totalSeconds > 0 {
+                        Text("Запрос доступа к «\(prompt.appName)» · подтвердите Touch ID (\(prompt.remainingSeconds)с)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Выбрано «\(prompt.appName)» · подтвердите Touch ID")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if prompt.totalSeconds > 0 {
+                    ProgressView(value: Double(prompt.remainingSeconds) / Double(max(1, prompt.totalSeconds)))
+                        .progressViewStyle(.linear)
+                        .tint(prompt.isDefaultApp ? .green : .orange)
+                }
+
+                if apps.count > 8 {
+                    ScrollView {
+                        tileGrid(for: prompt, apps: apps)
+                    }
+                    .frame(maxHeight: 210)
+                } else {
+                    tileGrid(for: prompt, apps: apps)
+                }
+
+                HStack(spacing: 6) {
+                    Label("Touch ID окно:", systemImage: "touchid")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    ForEach([(0, "1 раз"), (15, "+15с"), (60, "+1м"), (3600, "+1ч")], id: \.0) { secs, label in
+                        Button {
+                            agent.accessPrompt?.graceSeconds = secs
+                        } label: {
+                            Text(label)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .padding(.horizontal, 9).padding(.vertical, 4)
+                                .background(Capsule().fill(prompt.graceSeconds == secs ? Color.blue : Color.primary.opacity(0.10)))
+                                .foregroundStyle(prompt.graceSeconds == secs ? .white : .primary)
+                        }.buttonStyle(.plain)
+                    }
+                }
+
+                if !AgentModel.matchesAppName(prompt.appName, agent.defaultAllowedApp) {
+                    Toggle("Сделать «\(prompt.appName)» программой по умолчанию", isOn: Binding(
+                        get: { agent.accessPrompt?.makeDefault ?? false },
+                        set: { agent.accessPrompt?.makeDefault = $0 }
+                    ))
+                    .font(.system(size: 12.5))
+                }
+
+                HStack(spacing: 8) {
+                    Button("Отмена  Esc") {
+                        agent.denyAccessPrompt(reason: "Access cancelled by user.")
+                    }
+                    Button("Окно…") {
+                        agent.openWindowPickerFromAccessPrompt()
+                    }
+                    Spacer()
+                    if prompt.isDefaultApp && prompt.totalSeconds > 0 && prompt.graceSeconds == 0 {
+                        Button("Разрешить  ⏎") {
+                            agent.approveAccessPrompt(auto: false)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                    } else {
+                        Button {
+                            agent.approveAccessPrompt(auto: false, requireTouchID: true)
+                        } label: {
+                            Label("Подтвердить Touch ID", systemImage: "touchid")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.blue)
+                    }
+                }
+            }
+            .padding(20)
+            .frame(width: 500)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.14)))
+            .shadow(radius: 24, y: 8)
+            .padding(24)
+        }
+    }
+}
+
+final class AccessGateWindow {
+    private let panel: NSPanel
+    private let host: NSHostingView<AccessGateView>
+    private var isShown = false
+
+    init(agent: AgentModel) {
+        host = NSHostingView(rootView: AccessGateView(agent: agent))
+        panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 548, height: 320), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.contentView = host
+        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.hidesOnDeactivate = false
+    }
+
+    func update(visible: Bool) {
+        guard visible else {
+            if isShown {
+                isShown = false
+                panel.orderOut(nil)
+            }
+            return
+        }
+        guard !isShown else { return }
+        isShown = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isShown, let s = NSScreen.active ?? NSScreen.main else { return }
+            self.host.layoutSubtreeIfNeeded()
+            let f = self.host.fittingSize
+            self.panel.setContentSize(CGSize(width: max(f.width, 500), height: max(f.height, 240)))
+            let v = s.visibleFrame
+            self.panel.setFrameOrigin(CGPoint(x: v.midX - self.panel.frame.width / 2, y: v.midY - self.panel.frame.height / 2 + 30))
+            self.panel.orderFrontRegardless()
         }
     }
 }

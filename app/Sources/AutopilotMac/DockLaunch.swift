@@ -5,6 +5,7 @@ import ApplicationServices
 /// Real click only if "Allow real clicks" is on; otherwise the same result is done with a normal launch after the glide.
 enum DockLaunch {
     static func iconFrame(for app: String) -> (AXUIElement, CGRect)? {
+        if ScopeLock.shared.isLocked { return nil }
         guard AX.trusted, let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return nil }
         let root = AXUIElementCreateApplication(dock.processIdentifier)
         var items: [(AXUIElement, String, CGRect)] = []
@@ -29,6 +30,10 @@ enum DockLaunch {
     static func glide(to app: String, status: String, then action: @escaping (AXUIElement) -> Void) -> Bool {
         let agent = AgentModel.shared
         lastFailure = ""
+        if let s = ScopeLock.shared.current {
+            lastFailure = "locked to \(s.shortTitle)"
+            return false
+        }
         guard !agent.stopped else { lastFailure = "Autopilot is stopped"; return false }
         guard AX.trusted else {
             if !askedAX { askedAX = true; AX.askPermission() }          // once per launch: needed to find the Dock icon

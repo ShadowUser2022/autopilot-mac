@@ -8,9 +8,20 @@ enum WindowActions {
 
     static func apply(_ kind: Kind, to app: NSRunningApplication, then done: @escaping (String) -> Void) {
         let agent = AgentModel.shared
+        if let s = ScopeLock.shared.current {
+            guard app.processIdentifier == s.pid, ScopeLock.shared.isTargetAlive(s) else {
+                return done("Blocked: Autopilot is locked to \(s.shortTitle).")
+            }
+        }
         guard AX.trusted else { AX.askPermission(); return done("Turn on Accessibility for Autopilot to move windows.") }
         let root = AXUIElementCreateApplication(app.processIdentifier)
-        guard let win = AX.element(root, kAXFocusedWindowAttribute) ?? AX.element(root, kAXMainWindowAttribute), let f = AX.frame(win) else {
+        let win: AXUIElement?
+        if let s = ScopeLock.shared.current, s.mode == .window {
+            win = ScopeLock.shared.matchingAXWindow(in: root, scope: s)
+        } else {
+            win = AX.element(root, kAXFocusedWindowAttribute) ?? AX.element(root, kAXMainWindowAttribute)
+        }
+        guard let win = win, let f = AX.frame(win) else {
             return done("\(app.localizedName ?? "That app") has no open window.")
         }
         let name = app.localizedName ?? "window"

@@ -4,7 +4,7 @@ Purpose: keep the agent safe while we add features. Any session (Claude, Antigra
 
 ## Hard rules (never break)
 1. The brain only SUGGESTS (a number from a real list or structured action). Autopilot validates risk in `Guard.swift` and executes according to the active Execution Mode (`Dry-run` by default, `Step-by-step (Enter)`, or `SkyDive Flow` with real-mouse yield).
-2. Execution Mode defaults to `Dry-run` (`Allow real clicks` OFF). Risky actions (delete, send, publish, trash, `cmd+delete`, `cmd+return`) ALWAYS pause for `Enter` + Touch ID even in `SkyDive Flow`. `Never` actions (password fields, payments, permanent delete) are always refused.
+2. Execution Mode defaults to `Dry-run` (`Allow real clicks` OFF). Risky actions (delete, send, publish, trash, `cmd+delete`, `cmd+return`) highlight the target for `0.6 s` and ALWAYS prompt strict **Touch ID** directly (no extra `Enter`; Mac password fallback disabled when `Strict Touch ID` is ON, default ON) even in `SkyDive Flow`. Loosening `Execution Mode` or disabling `Strict Touch ID` also requires Touch ID. `Never` actions (password fields, payments, permanent delete) are always refused.
 3. Stop (`Option+Esc`), `Esc×2`, and real-mouse Yield (`UserYieldMonitor`) must work at every step; check `agent.stopped` and the loop token right before every action.
 4. Control server listens on `127.0.0.1:8765` only (supports legacy text commands + JSON `ping/observe/act/goal/steer/stop/selftest` for `scripts/autopilot_mcp.py`).
 5. No API keys or passwords in files or git. Cloud brain = user's own CLI login (`Claude` / `Antigravity`) or 3rd `Custom` slot (API keys stored in macOS Keychain via `KeychainStore.swift` or `env:VAR_NAME`).

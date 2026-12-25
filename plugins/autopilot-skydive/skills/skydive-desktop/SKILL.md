@@ -43,3 +43,14 @@ Call `autopilot_run_task(goal, context, app, max_steps)` when the user wants Aut
 - If `status` returns `"dry_run"`, tell the user what Autopilot would do and how to switch `Mode` in the menu bar (`Step-by-step` or `SkyDive Flow`).
 - If `status` returns `"yielded"`, report that Autopilot paused because the user moved their mouse.
 - If `status` returns `"stopped"`, stop immediately and report it.
+
+## 5. Window & App Scope Lock (`autopilot_scope`)
+
+- Use `autopilot_scope(action: "pick")` to open the native macOS `SCContentSharingPicker` (with the purple window-sharing indicator), or `lock_front` / `lock_app` to lock Autopilot strictly to a single window or app.
+- Use `autopilot_scope(action: "status")` to inspect the active lock and `unlock` to return to full-Mac mode. Under a lock, `AX`, screenshots, clicks, and global shortcuts outside the locked target are blocked in code.
+
+## 6. Background Safari JS, 5s Access Gate & Publishing Safety
+
+- By default (`defaultSafariOnly: true`), when `ScopeLock` is unlocked, requests targeting `Safari` show a 5-second countdown HUD prompt (`Разрешить` / `Отмена`) and auto-continue into a `Safari` `ScopeLock` if the user does not respond within 5s; non-Safari apps require explicit Touch ID confirmation (never auto-approved).
+- When targeting `Safari`, `Autopilot.app` inspects and operates web elements via its background `SafariBridge` without stealing window focus or moving the user's physical mouse (`auth`/payment pages and file inputs remain guarded).
+- Risky publishing steps highlight the target for `0.6s` and require strict **Touch ID**, with optional `1 раз` / `+15с` / `+1м` / `+1ч` publishing grace on the HUD or menu bar (`Publish Grace (Touch ID)`) scoped strictly to the target app PID and auto-revoked on screen lock/sleep/quit (never used for delete/trash, Terminal/Settings, or non-media files).

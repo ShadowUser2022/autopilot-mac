@@ -21,6 +21,7 @@ cat > "$APP/Contents/Info.plist" <<'PL'
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSMicrophoneUsageDescription</key><string>Autopilot listens only while you hold the talk shortcut. Speech is transcribed on this Mac.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Autopilot can use Apple on-device speech recognition to understand your voice commands. Audio stays on this Mac.</string>
+<key>NSAppleEventsUsageDescription</key><string>Autopilot uses Apple Events to inspect and operate web elements in Safari in the background without moving your physical mouse.</string>
 </dict></plist>
 PL
 # Stable signature = macOS keeps Accessibility / Microphone / Speech permissions between rebuilds.

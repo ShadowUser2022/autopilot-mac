@@ -21,6 +21,7 @@ final class AgentLoop {
     private let maxSteps = 20
     private var lastError: String?
     private var ocrDenied = false
+    private var lastCaptureRect: CGRect?
 
     private(set) var isActive = false
 
@@ -29,6 +30,25 @@ final class AgentLoop {
         let role: String
         let label: String
         let frame: CGRect
+        let domUID: String?
+        let isFileTrigger: Bool
+
+        init(el: AXUIElement?, role: String, label: String, frame: CGRect, domUID: String? = nil, isFileTrigger: Bool = false) {
+            self.el = el
+            self.role = role
+            self.label = label
+            self.frame = frame
+            self.domUID = domUID
+            self.isFileTrigger = isFileTrigger
+        }
+    }
+
+    private func canUseSafariJS(for app: NSRunningApplication?) -> Bool {
+        guard let app = app, SafariBridge.isSafari(app) else { return false }
+        return !SafariBridge.shared.hasNativeSheetOrMinimized(
+            safariPID: app.processIdentifier,
+            preferredWindowID: ScopeLock.shared.current?.windowID
+        ).hasSheet
     }
 
     func start(goal: String) {
@@ -37,6 +57,7 @@ final class AgentLoop {
             return VoiceController.shared.say("Allow Accessibility for Autopilot (System Settings > Privacy & Security), then ask again.", seconds: 7)
         }
         resolveTaskCallback(status: "cancelled", appName: "", message: "Replaced by a new goal.")
+        SafariBridge.shared.clearPin()
         token += 1
         history = []
         steeringNotes = []
@@ -54,12 +75,15 @@ final class AgentLoop {
 
     func cancel() {
         resolveTaskCallback(status: "stopped", appName: pinnedApp?.localizedName ?? "", message: "Stopped by user.")
+        SafariBridge.shared.clearPin()
+        UserYieldMonitor.shared.pausedForBackgroundSafari = false
         token += 1
         pending = nil
         isActive = false
         taskContext = ""
         pinnedApp = nil
         UserYieldMonitor.shared.stop()
+        Biometric.cancelActive()
     }
 
     /// Enter pressed: confirm proposed step (or resume after yield).
@@ -124,6 +148,8 @@ final class AgentLoop {
         let resolvedApp = appName ?? pinnedApp?.localizedName ?? frontApp()?.localizedName ?? ""
         let resolvedStatus = status ?? (message.hasPrefix("Done") ? "done" : (message.hasPrefix("Blocked") ? "blocked" : "stopped"))
         resolveTaskCallback(status: resolvedStatus, appName: resolvedApp, message: message)
+        SafariBridge.shared.clearPin()
+        UserYieldMonitor.shared.pausedForBackgroundSafari = false
         pending = nil
         token += 1
         isActive = false
@@ -134,11 +160,44 @@ final class AgentLoop {
         VoiceController.shared.say(message, seconds: 5)
     }
 
+    private func hasOpenSheetDialog(for pid: pid_t?) -> Bool {
+        guard let pid = pid else { return false }
+        let appAX = AXUIElementCreateApplication(pid)
+        var focusedWinRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(appAX, kAXFocusedWindowAttribute as CFString, &focusedWinRef)
+        let focusedWinEl = focusedWinRef.map { $0 as! AXUIElement }
+        var sheetsRef: CFTypeRef?
+        if let fw = focusedWinEl {
+            AXUIElementCopyAttributeValue(fw, "AXSheets" as CFString, &sheetsRef)
+        }
+        return ((sheetsRef as? [AXUIElement])?.isEmpty == false)
+            || (focusedWinEl.flatMap { AX.string($0, kAXRoleAttribute) } == "AXSheet")
+            || (focusedWinEl.flatMap { AX.string($0, kAXSubroleAttribute) } == "AXDialog")
+    }
+
     private func frontApp(goalHint: String = "") -> NSRunningApplication? {
-        FrontApp.visibleOrFrontmost(goalHint: goalHint.isEmpty ? currentGoal : goalHint)
+        if let s = ScopeLock.shared.current {
+            return ScopeLock.shared.isTargetAlive(s) ? NSRunningApplication(processIdentifier: s.pid) : nil
+        }
+        return FrontApp.visibleOrFrontmost(goalHint: goalHint.isEmpty ? currentGoal : goalHint)
     }
 
     private func resolveTargetApp(_ nameOrEmpty: String?, activate: Bool = false) -> NSRunningApplication? {
+        if let s = ScopeLock.shared.current {
+            guard ScopeLock.shared.matchesLockedApp(nameOrEmpty, scope: s),
+                  ScopeLock.shared.isTargetAlive(s),
+                  let app = NSRunningApplication(processIdentifier: s.pid) else { return nil }
+            if activate {
+                app.activate(options: [.activateIgnoringOtherApps])
+                if s.mode == .window {
+                    let root = AXUIElementCreateApplication(s.pid)
+                    if let axWin = ScopeLock.shared.matchingAXWindow(in: root, scope: s) {
+                        _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                    }
+                }
+            }
+            return app
+        }
         let raw = (nameOrEmpty ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.isEmpty {
             let target = pinnedApp ?? frontApp()
@@ -159,11 +218,16 @@ final class AgentLoop {
 
     private func step(_ goal: String, _ n: Int, _ t: Int) {
         guard t == token, !agent.stopped else { return }
+        if let s = ScopeLock.shared.current, !ScopeLock.shared.isTargetAlive(s) {
+            return finish("Blocked: locked target “\(s.shortTitle)” is closed or off-screen.", status: "blocked", appName: s.appName)
+        }
         guard n <= taskMaxSteps else { return finish("Stopped after \(taskMaxSteps) steps.", status: "max_steps") }
         guard let app = (pinnedApp?.isTerminated == false ? pinnedApp : nil) ?? frontApp(goalHint: goal) else {
             return finish("No app in front to work with.", status: "error")
         }
-        let needActivate = (NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier) && !UserYieldMonitor.shared.isYielded
+        let useSafariJS = canUseSafariJS(for: app)
+        UserYieldMonitor.shared.pausedForBackgroundSafari = useSafariJS
+        let needActivate = !useSafariJS && (NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier) && !UserYieldMonitor.shared.isYielded
         if needActivate {
             app.activate(options: [.activateIgnoringOtherApps])
         }
@@ -199,17 +263,26 @@ final class AgentLoop {
                 var targetEl: AXUIElement? = nil
                 var targetRole = ""
                 var targetLabel = ""
+                var matchedDOMItem: SafariBridge.DOMItem? = nil
                 if let pIdx = act.pick, items.indices.contains(pIdx - 1) {
                     let it = items[pIdx - 1]
                     targetEl = it.el
                     targetRole = it.role
                     targetLabel = it.label
                     act.point = CGPoint(x: it.frame.midX, y: it.frame.midY)
-                } else if let rawPt = act.point, let snapped = self.snapToAX(point: rawPt) {
-                    targetEl = snapped.el
-                    targetRole = snapped.role
-                    targetLabel = snapped.label
-                    act.point = CGPoint(x: snapped.frame.midX, y: snapped.frame.midY)
+                    if let uid = it.domUID { matchedDOMItem = SafariBridge.shared.cachedItem(forUID: uid) }
+                } else if let rawPt = act.point {
+                    if useSafariJS, let domHit = SafariBridge.shared.cachedItem(matchingPoint: rawPt) {
+                        matchedDOMItem = domHit
+                        targetRole = domHit.axRole
+                        targetLabel = domHit.label
+                        act.point = CGPoint(x: domHit.frame.midX, y: domHit.frame.midY)
+                    } else if let snapped = self.snapToAX(point: rawPt) {
+                        targetEl = snapped.el
+                        targetRole = snapped.role
+                        targetLabel = snapped.label
+                        act.point = CGPoint(x: snapped.frame.midX, y: snapped.frame.midY)
+                    }
                 }
                 if let tpIdx = act.toPick, items.indices.contains(tpIdx - 1) {
                     let it2 = items[tpIdx - 1]
@@ -227,42 +300,97 @@ final class AgentLoop {
                     return self.finish("Stuck repeating “\(act.summary)”. Stopped.")
                 }
 
-                let risk = Guard.classifyAction(act, targetRole: targetRole, targetLabel: targetLabel, windowTitle: winTitle)
+                let scopeCheck: (ok: Bool, reason: String)
+                if useSafariJS && act.kind != .drag {
+                    scopeCheck = act.point.map { ScopeLock.shared.validateInAppBounds($0, targetAppPID: app.processIdentifier) }
+                        ?? ScopeLock.shared.validateAction(act, targetAppPID: app.processIdentifier)
+                } else {
+                    scopeCheck = ScopeLock.shared.validateAction(act, targetAppPID: app.processIdentifier)
+                }
+                if !scopeCheck.ok {
+                    Journal.shared.log(heard: goal, action: act.kind.rawValue, target: act.summary, result: "scope_blocked")
+                    return self.finish("Blocked by Scope Lock: \(scopeCheck.reason)", status: "blocked", appName: appName)
+                }
+
+                if (act.kind == .click || act.kind == .doubleClick || act.kind == .type),
+                   targetEl != nil, !ActionRunner.isElementEnabled(targetEl) {
+                    return self.finish("Target control “\(targetLabel)” is currently disabled (grayed out).", status: "blocked", appName: appName)
+                }
+
+                let hasSheetDialog = self.hasOpenSheetDialog(for: app.processIdentifier)
+
+                let risk = Guard.classifyAction(act, targetRole: targetRole, targetLabel: targetLabel, windowTitle: winTitle, appBundleID: bundleID, appName: appName, isInsideFileDialog: hasSheetDialog)
                 if risk == .never {
                     Journal.shared.log(heard: goal, action: act.kind.rawValue, target: act.summary, result: "blocked")
                     return self.finish("Blocked for safety: \(act.summary)")
                 }
 
                 let desc = targetLabel.isEmpty ? act.summary : "\(act.summary) “\(targetLabel)”"
-                self.agent.pointCursor(cursorPt)
+                if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok {
+                    self.agent.pointCursor(cursorPt)
+                }
 
                 // Dry-run mode: never clicks/types
                 if self.agent.executionMode == .dryRun {
                     if self.taskDoneCallback != nil {
-                        self.agent.rippleCursor(cursorPt)
+                        if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok { self.agent.rippleCursor(cursorPt) }
                         return self.finish("Dry-run: would \(desc). Switch Mode to Step-by-step or SkyDive Flow to execute.", status: "dry_run", appName: appName)
                     }
                     self.agent.voice = .agentStep("Dry-run \(n): would \(desc)")
                     self.pending = { [weak self] in
                         guard let self = self, t == self.token, !self.agent.stopped else { return }
-                        self.agent.rippleCursor(cursorPt)
+                        if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok { self.agent.rippleCursor(cursorPt) }
                         self.history.append(stepTag)
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { self.step(goal, n + 1, t) }
                     }
                     return
                 }
 
-                // Risky actions ALWAYS pause for Enter + Touch ID
+                // Risky actions: highlight target for 0.6s, then prompt strict Touch ID directly (or use active publishing grace)
                 if risk == .risky {
-                    self.agent.voice = .agentStep("Confirm risky step (Touch ID): \(desc)")
-                    self.pending = { [weak self] in
+                    let graceEligible = Guard.canUsePublishingGrace(act, targetLabel: targetLabel, windowTitle: winTitle, appBundleID: bundleID, isInsideFileDialog: hasSheetDialog)
+                    if graceEligible && Biometric.isGraceActive(forPID: app.processIdentifier) {
+                        let highlightRect = targetEl.flatMap { AX.frame($0) } ?? CGRect(x: cursorPt.x - 24, y: cursorPt.y - 16, width: 48, height: 32)
+                        let graceLabel = Biometric.formattedGrace(Biometric.remainingGraceSeconds)
+                        if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok {
+                            self.agent.showCallout(targetGlobalRect: highlightRect, text: "Touch ID grace (\(graceLabel)): \(desc)", seconds: 0.7)
+                        }
+                        self.agent.voice = .agentThinking("Touch ID grace: \(desc)")
+                        self.agent.status = "Touch ID grace (\(graceLabel)): \(desc)"
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                            guard let self = self, t == self.token, !self.agent.stopped else { return }
+                            self.agent.clearCallout()
+                            self.runConfirmedStep(act: act, el: targetEl, domItem: matchedDOMItem, safariPID: useSafariJS ? app.processIdentifier : nil, cursorPt: cursorPt, bundleID: bundleID, stepTag: stepTag, desc: desc, goal: goal, n: n, t: t)
+                        }
+                        return
+                    }
+                    self.agent.voice = .agentThinking("Critical step — Touch ID: \(desc)")
+                    self.agent.status = "Critical step — Touch ID: \(desc)"
+                    let highlightRect = targetEl.flatMap { AX.frame($0) } ?? CGRect(x: cursorPt.x - 24, y: cursorPt.y - 16, width: 48, height: 32)
+                    if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok {
+                        self.agent.showCallout(targetGlobalRect: highlightRect, text: "Touch ID: \(desc)", seconds: 4.0)
+                    }
+                    self.agent.touchIDGraceChoice = 0
+                    self.agent.touchIDPromptActive = graceEligible
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                         guard let self = self, t == self.token, !self.agent.stopped else { return }
-                        Biometric.require(reason: desc) { ok in
+                        Biometric.require(
+                            reason: "confirm critical step: \(desc)",
+                            forPID: graceEligible ? app.processIdentifier : nil,
+                            graceSeconds: { [weak self] in self?.agent.touchIDGraceChoice ?? 0 }
+                        ) { ok in
+                            self.agent.touchIDPromptActive = false
+                            let chosenGrace = self.agent.touchIDGraceChoice
+                            self.agent.touchIDGraceChoice = 0
+                            self.agent.clearCallout()
                             guard ok, t == self.token, !self.agent.stopped else {
                                 Journal.shared.log(heard: goal, action: act.kind.rawValue, target: desc, result: "declined")
-                                return self.finish("Not confirmed. Stopped.")
+                                return self.finish("Touch ID not confirmed. Stopped.")
                             }
-                            self.runConfirmedStep(act: act, el: targetEl, cursorPt: cursorPt, bundleID: bundleID, stepTag: stepTag, desc: desc, goal: goal, n: n, t: t)
+                            if chosenGrace > 0 && graceEligible {
+                                self.agent.startGraceCountdown()
+                            }
+                            self.runConfirmedStep(act: act, el: targetEl, domItem: matchedDOMItem, safariPID: useSafariJS ? app.processIdentifier : nil, cursorPt: cursorPt, bundleID: bundleID, stepTag: stepTag, desc: desc, goal: goal, n: n, t: t)
                         }
                     }
                     return
@@ -273,7 +401,7 @@ final class AgentLoop {
                     self.agent.voice = .agentStep("Step \(n): \(desc) in \(appName)")
                     self.pending = { [weak self] in
                         guard let self = self, t == self.token, !self.agent.stopped else { return }
-                        self.runConfirmedStep(act: act, el: targetEl, cursorPt: cursorPt, bundleID: bundleID, stepTag: stepTag, desc: desc, goal: goal, n: n, t: t)
+                        self.runConfirmedStep(act: act, el: targetEl, domItem: matchedDOMItem, safariPID: useSafariJS ? app.processIdentifier : nil, cursorPt: cursorPt, bundleID: bundleID, stepTag: stepTag, desc: desc, goal: goal, n: n, t: t)
                     }
                     return
                 }
@@ -284,17 +412,18 @@ final class AgentLoop {
                 let glideDelay = max(0.32, 0.45 * speed)
                 DispatchQueue.main.asyncAfter(deadline: .now() + glideDelay) { [weak self] in
                     guard let self = self, t == self.token, !self.agent.stopped, !UserYieldMonitor.shared.isYielded else { return }
-                    self.runConfirmedStep(act: act, el: targetEl, cursorPt: cursorPt, bundleID: bundleID, stepTag: stepTag, desc: desc, goal: goal, n: n, t: t)
+                    self.runConfirmedStep(act: act, el: targetEl, domItem: matchedDOMItem, safariPID: useSafariJS ? app.processIdentifier : nil, cursorPt: cursorPt, bundleID: bundleID, stepTag: stepTag, desc: desc, goal: goal, n: n, t: t)
                 }
             }
         }
     }
 
-    private func runConfirmedStep(act: AgentAction, el: AXUIElement?, cursorPt: CGPoint, bundleID: String,
-                                  stepTag: String, desc: String, goal: String, n: Int, t: Int) {
-        agent.rippleCursor(cursorPt, double: act.kind == .doubleClick)
-        ActionRunner.execute(act, element: el, appBundleID: bundleID,
-                             abortCheck: { UserYieldMonitor.shared.isYielded }) { [weak self] ok in
+    private func runConfirmedStep(act: AgentAction, el: AXUIElement?, domItem: SafariBridge.DOMItem?, safariPID: pid_t?,
+                                  cursorPt: CGPoint, bundleID: String, stepTag: String, desc: String, goal: String, n: Int, t: Int) {
+        if safariPID == nil || ScopeLock.shared.validatePoint(cursorPt).ok {
+            agent.rippleCursor(cursorPt, double: act.kind == .doubleClick)
+        }
+        let finishStep: (Bool) -> Void = { [weak self] ok in
             DispatchQueue.main.async {
                 guard let self = self, t == self.token, !self.agent.stopped else { return }
                 guard ok else { return }
@@ -307,6 +436,28 @@ final class AgentLoop {
                 }
             }
         }
+        if let spid = safariPID, act.kind != .drag {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let res = SafariBridge.shared.executeAction(act, domItem: domItem, safariPID: spid, enforceTaskPin: true)
+                if res.ok {
+                    finishStep(true)
+                    return
+                }
+                if res.needsAXFallback {
+                    DispatchQueue.main.async {
+                        ActionRunner.execute(act, element: el, appBundleID: bundleID,
+                                             abortCheck: { UserYieldMonitor.shared.isYielded }, completion: finishStep)
+                    }
+                    return
+                }
+                DispatchQueue.main.async {
+                    self?.finish(res.error ?? "Safari action failed.", status: "error", appName: "Safari")
+                }
+            }
+            return
+        }
+        ActionRunner.execute(act, element: el, appBundleID: bundleID,
+                             abortCheck: { UserYieldMonitor.shared.isYielded }, completion: finishStep)
     }
 
     // MARK: - Decide next SkyDive action
@@ -338,6 +489,7 @@ final class AgentLoop {
         """
 
         lastError = nil
+        lastCaptureRect = nil
         var reply: String? = nil
         if agent.screenToCloud, CGPreflightScreenCaptureAccess(),
            let som = annotateScreenshot(items: limited, screen: screen) {
@@ -372,20 +524,35 @@ final class AgentLoop {
     }
 
     private func parseNormPoint(_ any: Any?, screen: NSScreen?) -> CGPoint? {
-        guard let arr = any as? [Any], arr.count == 2, let scr = screen ?? NSScreen.active ?? NSScreen.main else { return nil }
+        guard let arr = any as? [Any], arr.count == 2 else { return nil }
         let nums = arr.compactMap { ($0 as? Double) ?? Double("\($0)") }
         guard nums.count == 2 else { return nil }
         let nx = max(0, min(1000, nums[0])), ny = max(0, min(1000, nums[1]))
+        if let rect = lastCaptureRect ?? ScopeLock.shared.liveWindowBounds(), rect.width > 1, rect.height > 1 {
+            return CGPoint(x: rect.minX + (nx / 1000.0) * rect.width, y: rect.minY + (ny / 1000.0) * rect.height)
+        }
+        guard let scr = screen ?? NSScreen.active ?? NSScreen.main else { return nil }
         return ScreenCoords.fromNormalized(nx, ny, on: scr)
     }
 
     // MARK: - Hybrid Grounding (AX + Menus + OCR + Set-of-Marks)
     private func collect(_ app: NSRunningApplication) -> ([Item], String) {
         ocrDenied = false
+        if let s = ScopeLock.shared.current {
+            guard app.processIdentifier == s.pid, ScopeLock.shared.isTargetAlive(s) else { return ([], "") }
+        }
+        if SafariBridge.isSafari(app),
+           let sRes = SafariBridge.shared.collectElements(app: app, enforceTaskPin: isActive),
+           sRes.error == nil, !sRes.items.isEmpty {
+            let mapped = sRes.items.map {
+                Item(el: nil, role: $0.axRole, label: $0.label, frame: $0.frame, domUID: $0.uid, isFileTrigger: $0.isFileTrigger)
+            }
+            return (Array(mapped.prefix(90)), sRes.windowTitle)
+        }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         var out: [Item] = []
 
-        if let mb = AX.element(root, kAXMenuBarAttribute) {
+        if ScopeLock.shared.current?.mode != .window, let mb = AX.element(root, kAXMenuBarAttribute) {
             for c in AX.children(mb) where AX.string(c, kAXRoleAttribute) == "AXMenuBarItem" {
                 let l = AX.label(c)
                 if let f = AX.frame(c), !l.isEmpty, l != "Apple" {
@@ -407,9 +574,19 @@ final class AgentLoop {
             }
         }
 
-        let win = AX.element(root, kAXFocusedWindowAttribute) ?? AX.element(root, kAXMainWindowAttribute)
-        let winTitle = win.flatMap { AX.string($0, kAXTitleAttribute) } ?? ""
-        guard let winEl = win else { return (out, winTitle) }
+        let win: AXUIElement?
+        if let s = ScopeLock.shared.current, s.mode == .window {
+            win = ScopeLock.shared.matchingAXWindow(in: root, scope: s)
+        } else {
+            win = AX.element(root, kAXFocusedWindowAttribute) ?? AX.element(root, kAXMainWindowAttribute)
+        }
+        let winTitle = win.flatMap { AX.string($0, kAXTitleAttribute) } ?? (ScopeLock.shared.current?.windowTitle ?? "")
+        guard let winEl = win else {
+            if let s = ScopeLock.shared.current, s.mode == .window, let lb = ScopeLock.shared.liveWindowBounds(for: s) {
+                return (ocrItems(lb), winTitle)
+            }
+            return (out, winTitle)
+        }
 
         let roles: Set<String> = [
             "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem",
@@ -431,9 +608,12 @@ final class AgentLoop {
             queue.append(contentsOf: AX.children(el))
         }
         found.sort { $0.frame.minY != $1.frame.minY ? $0.frame.minY < $1.frame.minY : $0.frame.minX < $1.frame.minX }
+        if let lockedRect = ScopeLock.shared.liveWindowBounds() {
+            found = found.filter { lockedRect.insetBy(dx: -2, dy: -2).contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }
+        }
 
         if found.count < 12 {
-            let ocr = ocrItems(AX.frame(winEl)).filter { o in
+            let ocr = ocrItems(ScopeLock.shared.liveWindowBounds() ?? AX.frame(winEl)).filter { o in
                 let mid = CGPoint(x: o.frame.midX, y: o.frame.midY)
                 return !found.contains { $0.frame.insetBy(dx: -4, dy: -4).contains(mid) }
             }
@@ -443,6 +623,7 @@ final class AgentLoop {
     }
 
     private func snapToAX(point p: CGPoint) -> Item? {
+        if !ScopeLock.shared.validatePoint(p).ok { return nil }
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &hit) == .success,
               var el = hit else { return nil }
@@ -463,9 +644,11 @@ final class AgentLoop {
     /// Draws numbered Set-of-Marks badges onto an in-memory screenshot (never touches disk).
     private func annotateScreenshot(items: [Item], screen: NSScreen?) -> Data? {
         guard let shot = ScreenGrab.capture(maxWidth: 1280) else { return nil }
+        let capRect = shot.captureRect
+        self.lastCaptureRect = capRect
+        guard capRect.width > 1, capRect.height > 1 else { return shot.jpeg }
         let cg = shot.cgImage
         let w = cg.width, h = cg.height
-        guard let scr = screen ?? NSScreen.active ?? NSScreen.main else { return shot.jpeg }
 
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4,
                                    hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
@@ -476,20 +659,18 @@ final class AgentLoop {
         let cgCtx = ctx.cgContext
         cgCtx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
 
-        let h0 = NSScreen.screens.first?.frame.height ?? scr.frame.height
-        let scrTopQuartz = h0 - scr.frame.maxY
-        let sx = CGFloat(w) / scr.frame.width
-        let sy = CGFloat(h) / scr.frame.height
+        let sx = CGFloat(w) / capRect.width
+        let sy = CGFloat(h) / capRect.height
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11, weight: .bold),
             .foregroundColor: NSColor.white
         ]
 
         for (idx, it) in items.enumerated() {
-            let rectX = (it.frame.minX - scr.frame.minX) * sx
+            let rectX = (it.frame.minX - capRect.minX) * sx
             let rectW = it.frame.width * sx
             let rectH = it.frame.height * sy
-            let rectYTop = (it.frame.minY - scrTopQuartz) * sy
+            let rectYTop = (it.frame.minY - capRect.minY) * sy
             let rectYBottom = CGFloat(h) - rectYTop - rectH
             guard rectX + rectW > 0, rectX < CGFloat(w), rectYBottom + rectH > 0, rectYBottom < CGFloat(h) else { continue }
 
@@ -523,27 +704,41 @@ final class AgentLoop {
     private func ocrItems(_ window: CGRect?) -> [Item] {
         guard CGPreflightScreenCaptureAccess() else { CGRequestScreenCaptureAccess(); ocrDenied = true; return [] }
         guard let screen = NSScreen.active ?? NSScreen.main else { return [] }
-        var cgImage: CGImage? = ScreenGrab.capture(maxWidth: nil)?.cgImage
+        var cgImage: CGImage? = nil
+        var capRect: CGRect? = nil
+        if let shot = ScreenGrab.capture(maxWidth: nil) {
+            cgImage = shot.cgImage
+            capRect = shot.captureRect
+        }
         if cgImage == nil {
+            var captureArgs = ["-x", "-t", "png"]
+            if let s = ScopeLock.shared.current {
+                guard s.mode == .window, let wid = s.windowID, let lb = ScopeLock.shared.liveWindowBounds(for: s) else {
+                    return []
+                }
+                captureArgs = ["-x", "-l", "\(wid)", "-t", "png"]
+                capRect = lb
+            } else {
+                let f = screen.frame
+                let h0 = NSScreen.screens.first?.frame.height ?? f.height
+                capRect = CGRect(x: f.minX, y: h0 - f.maxY, width: f.width, height: f.height)
+            }
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("autopilot-ocr.png").path
-            let cap = Process(); cap.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture"); cap.arguments = ["-x", "-t", "png", tmp]
+            let cap = Process(); cap.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture"); cap.arguments = captureArgs + [tmp]
             cap.standardOutput = FileHandle.nullDevice; cap.standardError = FileHandle.nullDevice
             guard (try? cap.run()) != nil else { return [] }
             cap.waitUntilExit()
             defer { try? FileManager.default.removeItem(atPath: tmp) }
             cgImage = NSImage(contentsOfFile: tmp)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
         }
-        guard let cg = cgImage else { return [] }
+        guard let cg = cgImage, let cr = capRect, cr.width > 1, cr.height > 1 else { return [] }
         let req = VNRecognizeTextRequest(); req.recognitionLevel = .accurate; req.usesLanguageCorrection = false
         try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
-        let f = screen.frame
-        let h0 = NSScreen.screens.first?.frame.height ?? f.height
-        let scrTopQuartz = h0 - f.maxY
         var out: [Item] = []
         for o in (req.results ?? []) {
             guard let t = o.topCandidates(1).first?.string.trimmingCharacters(in: .whitespaces), t.count >= 2 else { continue }
             let b = o.boundingBox
-            let r = CGRect(x: f.minX + b.minX * f.width, y: scrTopQuartz + (1 - b.maxY) * f.height, width: b.width * f.width, height: b.height * f.height)
+            let r = CGRect(x: cr.minX + b.minX * cr.width, y: cr.minY + (1 - b.maxY) * cr.height, width: b.width * cr.width, height: b.height * cr.height)
             if let w = window, !w.insetBy(dx: -4, dy: -4).contains(CGPoint(x: r.midX, y: r.midY)) { continue }
             out.append(Item(el: nil, role: "Text", label: String(t.prefix(60)), frame: r))
         }
@@ -565,10 +760,21 @@ final class AgentLoop {
         guard AX.trusted else {
             return ["ok": false, "error": "Accessibility permission not granted for Autopilot."]
         }
-        guard let app = resolveTargetApp(appName, activate: appName != nil) else {
+        if let s = ScopeLock.shared.current {
+            if !ScopeLock.shared.matchesLockedApp(appName, scope: s) {
+                return ["ok": false, "blocked": true, "error": "Blocked by Scope Lock: locked to “\(s.shortTitle)”."]
+            }
+            if !ScopeLock.shared.isTargetAlive(s) {
+                return ["ok": false, "blocked": true, "error": "Locked target “\(s.shortTitle)” is closed or off-screen."]
+            }
+        }
+        let candidate = resolveTargetApp(appName, activate: false)
+        let useSafariJS = canUseSafariJS(for: candidate)
+        let needFocus = !useSafariJS && ((appName != nil && !appName!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || ScopeLock.shared.isLocked)
+        guard let app = resolveTargetApp(appName, activate: needFocus) else {
             return ["ok": false, "error": appName == nil ? "No frontmost application." : "App not running: \(appName!)"]
         }
-        if let n = appName, !n.isEmpty { Thread.sleep(forTimeInterval: 0.22) }
+        if needFocus { Thread.sleep(forTimeInterval: 0.22) }
         let (items, winTitle) = collect(app)
         let limited = Array(items.prefix(60))
         if showOverlay {
@@ -604,10 +810,21 @@ final class AgentLoop {
         guard AX.trusted else {
             return ["ok": false, "error": "Accessibility permission not granted for Autopilot."]
         }
-        guard let app = resolveTargetApp(appName, activate: appName != nil) else {
+        if let s = ScopeLock.shared.current {
+            if !ScopeLock.shared.matchesLockedApp(appName, scope: s) {
+                return ["ok": false, "blocked": true, "error": "Blocked by Scope Lock: locked to “\(s.shortTitle)”."]
+            }
+            if !ScopeLock.shared.isTargetAlive(s) {
+                return ["ok": false, "blocked": true, "error": "Locked target “\(s.shortTitle)” is closed or off-screen."]
+            }
+        }
+        let candidate = resolveTargetApp(appName, activate: false)
+        let useSafariJS = canUseSafariJS(for: candidate)
+        let needFocus = !useSafariJS && ((appName != nil && !appName!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || ScopeLock.shared.isLocked)
+        guard let app = resolveTargetApp(appName, activate: needFocus) else {
             return ["ok": false, "error": appName == nil ? "No frontmost application." : "App not running: \(appName!)"]
         }
-        if let n = appName, !n.isEmpty { Thread.sleep(forTimeInterval: 0.22) }
+        if needFocus { Thread.sleep(forTimeInterval: 0.22) }
         let (items, winTitle) = collect(app)
         let encoded: [[String: Any]] = items.enumerated().map { idx, it in
             [
@@ -635,8 +852,19 @@ final class AgentLoop {
             return ["ok": false, "error": "Accessibility permission not granted for Autopilot."]
         }
         let appName = dict["app"] as? String
-        let app = resolveTargetApp(appName, activate: appName != nil)
-        if let n = appName, !n.isEmpty { Thread.sleep(forTimeInterval: 0.2) }
+        if let s = ScopeLock.shared.current {
+            if !ScopeLock.shared.matchesLockedApp(appName, scope: s) {
+                return ["ok": false, "blocked": true, "error": "Blocked by Scope Lock: locked to “\(s.shortTitle)”."]
+            }
+            if !ScopeLock.shared.isTargetAlive(s) {
+                return ["ok": false, "blocked": true, "error": "Locked target “\(s.shortTitle)” is closed or off-screen."]
+            }
+        }
+        let candidate = resolveTargetApp(appName, activate: false)
+        let useSafariJS = canUseSafariJS(for: candidate)
+        let needFocus = !useSafariJS && ((appName != nil && !appName!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || ScopeLock.shared.isLocked)
+        let app = resolveTargetApp(appName, activate: needFocus)
+        if needFocus { Thread.sleep(forTimeInterval: 0.2) }
 
         let pick = (dict["pick"] as? Int) ?? Int("\(dict["pick"] ?? "")")
         var rect: CGRect? = nil
@@ -659,6 +887,9 @@ final class AgentLoop {
         }
         guard let finalRect = rect else {
             return ["ok": false, "error": "Provide a valid pick ID or (x, y) coordinates."]
+        }
+        if !ScopeLock.shared.validatePoint(CGPoint(x: finalRect.midX, y: finalRect.midY)).ok {
+            return ["ok": false, "blocked": true, "error": "Target is outside locked scope."]
         }
         let caption = ((dict["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (targetLabel.isEmpty ? "Look here" : targetLabel)
         let secs = (dict["seconds"] as? Double) ?? Double("\(dict["seconds"] ?? "")") ?? 6.0
@@ -690,9 +921,20 @@ final class AgentLoop {
             guard !goal.isEmpty else { completion(["ok": false, "error": "Missing goal"]); return }
             let ctx = (dict["context"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let appName = (dict["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let s = ScopeLock.shared.current {
+                if !ScopeLock.shared.matchesLockedApp(appName, scope: s) {
+                    completion(["ok": false, "blocked": true, "error": "Blocked by Scope Lock: locked to “\(s.shortTitle)”."])
+                    return
+                }
+                if !ScopeLock.shared.isTargetAlive(s) {
+                    completion(["ok": false, "blocked": true, "error": "Locked target “\(s.shortTitle)” is closed or off-screen."])
+                    return
+                }
+            }
             let requestedSteps = (dict["max_steps"] as? Int) ?? Int("\(dict["max_steps"] ?? "")") ?? 12
 
             self.resolveTaskCallback(status: "cancelled", appName: "", message: "Replaced by a new task.")
+            SafariBridge.shared.clearPin()
             self.token += 1
             self.history = []
             self.steeringNotes = []
@@ -772,78 +1014,202 @@ final class AgentLoop {
             )
 
             let appName = dict["app"] as? String
-            let app = self.resolveTargetApp(appName, activate: appName != nil)
-            if let n = appName, !n.isEmpty { Thread.sleep(forTimeInterval: 0.2) }
-            let bundleID = app?.bundleIdentifier ?? ""
-            var targetEl: AXUIElement? = nil
-            var targetRole = ""
-            var targetLabel = ""
-            var winTitle = ""
-
-            if let pickId = pick, let app = app {
-                let (items, wt) = self.collect(app)
-                winTitle = wt
-                if items.indices.contains(pickId - 1) {
-                    let it = items[pickId - 1]
-                    targetEl = it.el; targetRole = it.role; targetLabel = it.label
-                    act.point = CGPoint(x: it.frame.midX, y: it.frame.midY)
+            if let s = ScopeLock.shared.current {
+                if !ScopeLock.shared.matchesLockedApp(appName, scope: s) {
+                    completion(["ok": false, "blocked": true, "error": "Blocked by Scope Lock: locked to “\(s.shortTitle)”."])
+                    return
                 }
-            } else if let pt = act.point, let snapped = self.snapToAX(point: pt) {
-                targetEl = snapped.el; targetRole = snapped.role; targetLabel = snapped.label
+                if !ScopeLock.shared.isTargetAlive(s) {
+                    completion(["ok": false, "blocked": true, "error": "Locked target “\(s.shortTitle)” is closed or off-screen."])
+                    return
+                }
             }
+            let candidate = self.resolveTargetApp(appName, activate: false)
+            let useSafariJS = self.canUseSafariJS(for: candidate)
+            let needFocus = !useSafariJS && ((appName != nil && !appName!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || ScopeLock.shared.isLocked)
+            let preFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let app = self.resolveTargetApp(appName, activate: needFocus)
+            let wasFront = (app != nil && preFrontPID == app?.processIdentifier)
+            let delay: Double = (needFocus && !wasFront) ? 0.22 : 0.0
 
-            let risk = Guard.classifyAction(act, targetRole: targetRole, targetLabel: targetLabel, windowTitle: winTitle)
-            if risk == .never {
-                completion(["ok": false, "blocked": true, "error": "Blocked by safety guard: \(act.summary)"])
-                return
-            }
-
-            let cursorPt = act.point ?? CGPoint(x: 500, y: 340)
-            self.agent.pointCursor(cursorPt)
-            let desc = targetLabel.isEmpty ? act.summary : "\(act.summary) “\(targetLabel)”"
-
-            if self.agent.executionMode == .dryRun {
-                self.agent.rippleCursor(cursorPt)
-                self.agent.status = "Dry-run: \(desc)"
-                completion(["ok": true, "dryRun": true, "would": desc, "risk": risk.rawValue])
-                return
-            }
-
-            let performNow: () -> Void = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self = self, !self.agent.stopped else {
                     completion(["ok": false, "error": "Stopped before execution."])
                     return
                 }
-                self.agent.rippleCursor(cursorPt, double: act.kind == .doubleClick)
-                ActionRunner.execute(act, element: targetEl, appBundleID: bundleID, abortCheck: { false }) { ok in
-                    Journal.shared.log(heard: "MCP/Bridge", action: act.kind.rawValue, target: desc, result: ok ? "done" : "failed")
-                    completion(["ok": ok, "executed": ok, "action": act.kind.rawValue, "target": desc])
-                }
-            }
+                let bundleID = app?.bundleIdentifier ?? ""
+                var targetEl: AXUIElement? = nil
+                var targetRole = ""
+                var targetLabel = ""
+                var winTitle = ""
+                var matchedDOMItem: SafariBridge.DOMItem? = nil
 
-            if risk == .risky {
-                self.agent.voice = .agentStep("MCP risky step (Touch ID): \(desc)")
-                self.pending = {
-                    Biometric.require(reason: desc) { ok in
-                        self.agent.voice = .idle
-                        if ok { performNow() } else { completion(["ok": false, "declined": true, "error": "Touch ID declined."]) }
+                if let pickId = pick, let app = app {
+                    let (items, wt) = self.collect(app)
+                    winTitle = wt
+                    if items.indices.contains(pickId - 1) {
+                        let it = items[pickId - 1]
+                        targetEl = it.el; targetRole = it.role; targetLabel = it.label
+                        act.point = CGPoint(x: it.frame.midX, y: it.frame.midY)
+                        if let uid = it.domUID { matchedDOMItem = SafariBridge.shared.cachedItem(forUID: uid) }
+                    }
+                } else if let pt = act.point {
+                    if useSafariJS, let domHit = SafariBridge.shared.cachedItem(matchingPoint: pt) {
+                        matchedDOMItem = domHit
+                        targetRole = domHit.axRole
+                        targetLabel = domHit.label
+                        act.point = CGPoint(x: domHit.frame.midX, y: domHit.frame.midY)
+                    } else if let snapped = self.snapToAX(point: pt) {
+                        targetEl = snapped.el; targetRole = snapped.role; targetLabel = snapped.label
                     }
                 }
-                return
-            }
 
-            if self.agent.executionMode == .stepByStep {
-                self.agent.voice = .agentStep("MCP step: \(desc)")
-                self.pending = {
-                    self.agent.voice = .idle
-                    performNow()
+                let scopeCheck: (ok: Bool, reason: String)
+                if useSafariJS && act.kind != .drag {
+                    scopeCheck = act.point.map { ScopeLock.shared.validateInAppBounds($0, targetAppPID: app?.processIdentifier) }
+                        ?? ScopeLock.shared.validateAction(act, targetAppPID: app?.processIdentifier)
+                } else {
+                    scopeCheck = ScopeLock.shared.validateAction(act, targetAppPID: app?.processIdentifier)
                 }
-                return
-            }
+                if !scopeCheck.ok {
+                    completion(["ok": false, "blocked": true, "error": "Blocked by Scope Lock: \(scopeCheck.reason)"])
+                    return
+                }
 
-            // SkyDive Flow
-            self.agent.status = "MCP: \(desc)"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { performNow() }
+                if (act.kind == .click || act.kind == .doubleClick || act.kind == .type),
+                   targetEl != nil, !ActionRunner.isElementEnabled(targetEl) {
+                    completion(["ok": false, "blocked": true, "error": "Target control “\(targetLabel)” is currently disabled (grayed out)."])
+                    return
+                }
+
+                let hasSheetDialog = self.hasOpenSheetDialog(for: app?.processIdentifier)
+                let risk = Guard.classifyAction(act, targetRole: targetRole, targetLabel: targetLabel, windowTitle: winTitle, appBundleID: bundleID, appName: app?.localizedName ?? "", isInsideFileDialog: hasSheetDialog)
+                if risk == .never {
+                    completion(["ok": false, "blocked": true, "error": "Blocked by safety guard: \(act.summary)"])
+                    return
+                }
+
+                let cursorPt = act.point ?? CGPoint(x: 500, y: 340)
+                if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok {
+                    self.agent.pointCursor(cursorPt)
+                }
+                let desc = targetLabel.isEmpty ? act.summary : "\(act.summary) “\(targetLabel)”"
+
+                if self.agent.executionMode == .dryRun {
+                    if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok { self.agent.rippleCursor(cursorPt) }
+                    self.agent.status = "Dry-run: \(desc)"
+                    completion(["ok": true, "dryRun": true, "would": desc, "risk": risk.rawValue])
+                    return
+                }
+
+                let performNow: () -> Void = { [weak self] in
+                    guard let self = self, !self.agent.stopped else {
+                        completion(["ok": false, "error": "Stopped before execution."])
+                        return
+                    }
+                    if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok {
+                        self.agent.rippleCursor(cursorPt, double: act.kind == .doubleClick)
+                    }
+                    if useSafariJS, let spid = app?.processIdentifier, act.kind != .drag {
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let res = SafariBridge.shared.executeAction(act, domItem: matchedDOMItem, safariPID: spid, enforceTaskPin: false)
+                            if res.ok {
+                                Journal.shared.log(heard: "MCP/Bridge", action: act.kind.rawValue, target: desc, result: "done")
+                                completion(["ok": true, "executed": true, "mode": "safari_js", "action": act.kind.rawValue, "target": desc])
+                                return
+                            }
+                            if res.needsAXFallback {
+                                DispatchQueue.main.async {
+                                    ActionRunner.execute(act, element: targetEl, appBundleID: bundleID, abortCheck: { false }) { ok in
+                                        Journal.shared.log(heard: "MCP/Bridge", action: act.kind.rawValue, target: desc, result: ok ? "done" : "failed")
+                                        completion(["ok": ok, "executed": ok, "action": act.kind.rawValue, "target": desc])
+                                    }
+                                }
+                                return
+                            }
+                            completion(["ok": false, "error": res.error ?? "Safari JS action failed."])
+                        }
+                        return
+                    }
+                    ActionRunner.execute(act, element: targetEl, appBundleID: bundleID, abortCheck: { false }) { ok in
+                        Journal.shared.log(heard: "MCP/Bridge", action: act.kind.rawValue, target: desc, result: ok ? "done" : "failed")
+                        completion(["ok": ok, "executed": ok, "action": act.kind.rawValue, "target": desc])
+                    }
+                }
+
+                if risk == .risky {
+                    let graceEligible = Guard.canUsePublishingGrace(act, targetLabel: targetLabel, windowTitle: winTitle, appBundleID: bundleID, isInsideFileDialog: hasSheetDialog)
+                    if graceEligible && Biometric.isGraceActive(forPID: app?.processIdentifier) {
+                        let graceLabel = Biometric.formattedGrace(Biometric.remainingGraceSeconds)
+                        let highlightRect = targetEl.flatMap { AX.frame($0) } ?? CGRect(x: cursorPt.x - 24, y: cursorPt.y - 16, width: 48, height: 32)
+                        if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok {
+                            self.agent.showCallout(targetGlobalRect: highlightRect, text: "Touch ID grace (\(graceLabel)): \(desc)", seconds: 0.7)
+                        }
+                        self.agent.voice = .agentThinking("Touch ID grace: \(desc)")
+                        self.agent.status = "Touch ID grace (\(graceLabel)): \(desc)"
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                            guard let self = self, !self.agent.stopped else {
+                                completion(["ok": false, "stopped": true, "error": "Stopped before execution."])
+                                return
+                            }
+                            self.agent.clearCallout()
+                            self.agent.voice = .idle
+                            performNow()
+                        }
+                        return
+                    }
+                    self.agent.voice = .agentThinking("Critical MCP step — Touch ID: \(desc)")
+                    self.agent.status = "Critical step — Touch ID: \(desc)"
+                    let highlightRect = targetEl.flatMap { AX.frame($0) } ?? CGRect(x: cursorPt.x - 24, y: cursorPt.y - 16, width: 48, height: 32)
+                    if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok {
+                        self.agent.showCallout(targetGlobalRect: highlightRect, text: "Touch ID: \(desc)", seconds: 4.0)
+                    }
+                    self.agent.touchIDGraceChoice = 0
+                    self.agent.touchIDPromptActive = graceEligible
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        guard let self = self, !self.agent.stopped else {
+                            self?.agent.touchIDPromptActive = false
+                            self?.agent.touchIDGraceChoice = 0
+                            completion(["ok": false, "stopped": true, "error": "Stopped before Touch ID."])
+                            return
+                        }
+                        Biometric.require(
+                            reason: "confirm critical action: \(desc)",
+                            forPID: graceEligible ? app?.processIdentifier : nil,
+                            graceSeconds: { [weak self] in self?.agent.touchIDGraceChoice ?? 0 }
+                        ) { ok in
+                            self.agent.touchIDPromptActive = false
+                            let chosenGrace = self.agent.touchIDGraceChoice
+                            self.agent.touchIDGraceChoice = 0
+                            self.agent.clearCallout()
+                            self.agent.voice = .idle
+                            if ok && !self.agent.stopped {
+                                if chosenGrace > 0 && graceEligible {
+                                    self.agent.startGraceCountdown()
+                                }
+                                performNow()
+                            } else {
+                                Journal.shared.log(heard: "MCP/Bridge", action: act.kind.rawValue, target: desc, result: "declined")
+                                completion(["ok": false, "declined": true, "error": "Touch ID declined."])
+                            }
+                        }
+                    }
+                    return
+                }
+
+                if self.agent.executionMode == .stepByStep {
+                    self.agent.voice = .agentStep("MCP step: \(desc)")
+                    self.pending = {
+                        self.agent.voice = .idle
+                        performNow()
+                    }
+                    return
+                }
+
+                // SkyDive Flow
+                self.agent.status = "MCP: \(desc)"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { performNow() }
+            }
         }
     }
 }

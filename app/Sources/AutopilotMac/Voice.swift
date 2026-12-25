@@ -4,15 +4,63 @@ import ScreenCaptureKit
 
 /// In-memory screenshot helper (macOS 14+ ScreenCaptureKit, zero disk writes).
 enum ScreenGrab {
-    static func capture(maxWidth: Int? = nil) -> (cgImage: CGImage, jpeg: Data?)? {
+    static func capture(maxWidth: Int? = nil) -> (cgImage: CGImage, jpeg: Data?, captureRect: CGRect)? {
         guard #available(macOS 14.0, *) else { return nil }
         let sem = DispatchSemaphore(value: 0)
-        var result: (CGImage, Data?)?
+        var result: (CGImage, Data?, CGRect)?
         let targetDisplayID = (NSScreen.active ?? NSScreen.main)?
             .deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+        let lockedScope = ScopeLock.shared.current
         Task {
             defer { sem.signal() }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return }
+
+            if let s = lockedScope {
+                if s.mode == .window, let wid = s.windowID {
+                    guard let scWin = content.windows.first(where: { $0.windowID == wid }),
+                          scWin.frame.width > 4, scWin.frame.height > 4 else { return }
+                    let cfg = SCStreamConfiguration()
+                    cfg.showsCursor = false
+                    let scale = Double((NSScreen.active ?? NSScreen.main)?.backingScaleFactor ?? 2.0)
+                    let rawW = max(1, Int(Double(scWin.frame.width) * (maxWidth == nil ? scale : 1.0)))
+                    if let mw = maxWidth, Int(scWin.frame.width) > mw {
+                        cfg.width = mw
+                        cfg.height = max(1, Int(Double(scWin.frame.height) * Double(mw) / Double(scWin.frame.width)))
+                    } else if maxWidth != nil {
+                        cfg.width = max(1, Int(scWin.frame.width))
+                        cfg.height = max(1, Int(scWin.frame.height))
+                    } else {
+                        cfg.width = rawW
+                        cfg.height = max(1, Int(Double(scWin.frame.height) * scale))
+                    }
+                    let filter = SCContentFilter(desktopIndependentWindow: scWin)
+                    guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return }
+                    let jpeg = maxWidth != nil ? NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.82]) : nil
+                    result = (cg, jpeg, scWin.frame)
+                    return
+                } else {
+                    guard let scApp = content.applications.first(where: { $0.processID == s.pid }) else { return }
+                    let appWinDisplay = content.windows.first(where: { $0.owningApplication?.processID == s.pid && $0.isOnScreen })
+                        .flatMap { w in content.displays.first { $0.frame.intersects(w.frame) } }
+                    let display = appWinDisplay ?? content.displays.first { $0.displayID == targetDisplayID } ?? content.displays.first
+                    guard let d = display else { return }
+                    let cfg = SCStreamConfiguration()
+                    cfg.showsCursor = false
+                    if let mw = maxWidth, d.width > mw {
+                        cfg.width = mw
+                        cfg.height = max(1, Int(Double(d.height) * Double(mw) / Double(d.width)))
+                    } else {
+                        cfg.width = d.width
+                        cfg.height = d.height
+                    }
+                    let filter = SCContentFilter(display: d, including: [scApp], exceptingWindows: [])
+                    guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return }
+                    let jpeg = maxWidth != nil ? NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.82]) : nil
+                    result = (cg, jpeg, d.frame)
+                    return
+                }
+            }
+
             let display = content.displays.first { $0.displayID == targetDisplayID } ?? content.displays.first
             guard let d = display else { return }
             let cfg = SCStreamConfiguration()
@@ -27,7 +75,7 @@ enum ScreenGrab {
             let filter = SCContentFilter(display: d, excludingWindows: [])
             guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return }
             let jpeg = maxWidth != nil ? NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.82]) : nil
-            result = (cg, jpeg)
+            result = (cg, jpeg, d.frame)
         }
         _ = sem.wait(timeout: .now() + 5)
         return result
@@ -664,6 +712,9 @@ final class VoiceController {
             }
             return .say("No app, folder or file called \"\(target)\".", 4)
         case "open_url":
+            if let s = ScopeLock.shared.current, !ScopeLock.shared.isLockedToBrowser(s) {
+                return .say("Blocked: locked to \(s.shortTitle) (not a browser).", 4)
+            }
             let title = target.isEmpty ? "website" : target
             guard let url = sanitizeWebURL(target: title, rawURL: r.question) else { return .say("Could not build URL for \"\(title)\".", 4) }
             return .state(.confirmURL(title: title, url: url.absoluteString, heard: heard))
@@ -671,13 +722,20 @@ final class VoiceController {
             let title = target.isEmpty ? text : target
             var opts: [Suggestion] = []
             if let app = resolveApp(title) {
-                opts.append(Suggestion(label: "Open \(app)", intent: "open_app", target: app, path: ""))
+                if ScopeLock.shared.matchesLockedApp(app) {
+                    opts.append(Suggestion(label: "Open \(app)", intent: "open_app", target: app, path: ""))
+                }
             } else if let url = sanitizeWebURL(target: title, rawURL: r.question) {
-                opts.append(Suggestion(label: "Open \(title) in browser", intent: "open_url", target: title, path: url.absoluteString))
+                if ScopeLock.shared.current == nil || ScopeLock.shared.isLockedToBrowser() {
+                    opts.append(Suggestion(label: "Open \(title) in browser", intent: "open_url", target: title, path: url.absoluteString))
+                }
             }
             opts.append(Suggestion(label: "Explain \(title)", intent: "ask_topic", target: title, path: ""))
             return .suggest(opts)
         case "select_file":
+            if let s = ScopeLock.shared.current, s.bundleID != "com.apple.finder" {
+                return .say("Blocked: Autopilot is locked to \(s.shortTitle).", 4)
+            }
             if let f = findFile(target) { return .state(.confirmReveal(path: f, heard: heard)) }
             return .say("No file found for \"\(target)\".", 4)
         case "run_task":
@@ -742,6 +800,9 @@ final class VoiceController {
 
     /// Only an app that is running right now; Finder and Autopilot itself are never quit.
     private func quitTarget(_ spoken: String) -> Outcome {
+        if let s = ScopeLock.shared.current {
+            return .say("Blocked: Autopilot is locked to \(s.shortTitle).", 4)
+        }
         guard let app = resolveApp(spoken) else { return .say("No app called \"\(spoken)\".", 4) }
         let running = NSWorkspace.shared.runningApplications.contains { $0.localizedName == app && $0.activationPolicy == .regular }
         if app == "Finder" || app == "Autopilot" { return .say("I do not quit \(app).", 3) }
@@ -771,6 +832,9 @@ final class VoiceController {
             if app == nil { return .say("\(name) is not running.", 3) }
         } else { return .say("No app called \"\(spoken)\".", 4) }
         guard let a = app, a.processIdentifier != getpid() else { return .say("No app to hide.", 3) }
+        if let s = ScopeLock.shared.current, (s.mode == .window || a.processIdentifier != s.pid) {
+            return .say("Blocked: Autopilot is locked to \(s.shortTitle).", 4)
+        }
         let name = a.localizedName ?? "app"
         return .action("hide app") { [weak self] in
             // the second cursor travels to the app's Dock icon, pulses, then the app hides
@@ -803,6 +867,9 @@ final class VoiceController {
             if app == nil { return .say("\(name) is not running.", 3) } }
         else { return .say("Which window? Say \"\(kind.rawValue) this window\" or \"\(kind.rawValue) Safari\".", 5) }
         guard let a = app, a.processIdentifier != getpid() else { return .say("No window to \(kind.rawValue).", 3) }
+        if let s = ScopeLock.shared.current, a.processIdentifier != s.pid {
+            return .say("Blocked: Autopilot is locked to \(s.shortTitle).", 4)
+        }
         return .action("\(kind.rawValue) window") { [weak self] in
             WindowActions.apply(kind, to: a) { msg in self?.say(msg, seconds: 3) }
         }
@@ -817,22 +884,45 @@ final class VoiceController {
             return suggestScreen(TaskRunner.list())
         }
         if lower == "scroll down" || lower == "scroll down please" {
+            if let s = ScopeLock.shared.current {
+                guard ScopeLock.shared.isTargetAlive(s) else { return .say("Locked target “\(s.shortTitle)” is not visible.", 4) }
+                let pt = ScopeLock.shared.liveWindowBounds(for: s).map { CGPoint(x: $0.midX, y: $0.midY) }
+                return .action("scroll down") { ActionRunner.scroll(at: pt, dx: 0, dy: -360, app: s.bundleID) { _ in } }
+            }
             return .action("scroll down") { ActionRunner.scroll(at: nil, dx: 0, dy: -360, app: "") { _ in } }
         }
         if lower == "scroll up" || lower == "scroll up please" {
+            if let s = ScopeLock.shared.current {
+                guard ScopeLock.shared.isTargetAlive(s) else { return .say("Locked target “\(s.shortTitle)” is not visible.", 4) }
+                let pt = ScopeLock.shared.liveWindowBounds(for: s).map { CGPoint(x: $0.midX, y: $0.midY) }
+                return .action("scroll up") { ActionRunner.scroll(at: pt, dx: 0, dy: 360, app: s.bundleID) { _ in } }
+            }
             return .action("scroll up") { ActionRunner.scroll(at: nil, dx: 0, dy: 360, app: "") { _ in } }
         }
         if let (k, rest) = parseWindow(text) { return windowTarget(k, rest) }
         if let h = parseHide(text) { return hideTarget(h) }
         if let q = parseQuit(text) { return quitTarget(q) }
-        if let name = parseSelect(text), let f = findFile(name) { return .state(.confirmReveal(path: f, heard: text)) }
+        if let name = parseSelect(text) {
+            if let s = ScopeLock.shared.current, s.bundleID != "com.apple.finder" {
+                return .say("Blocked: Autopilot is locked to \(s.shortTitle).", 4)
+            }
+            if let f = findFile(name) { return .state(.confirmReveal(path: f, heard: text)) }
+        }
         if let app = parse(text) { return openTarget(app, text) }
         return nil
     }
 
     /// app -> folder/disk -> file. nil if nothing matches.
     private func openTarget(_ name: String, _ heard: String) -> Outcome? {
-        if let app = resolveApp(name) { return .state(.confirm(app: app, heard: heard)) }
+        if let app = resolveApp(name) {
+            if !ScopeLock.shared.matchesLockedApp(app) {
+                return .say("Blocked: Autopilot is locked to \(ScopeLock.shared.current?.shortTitle ?? "another app").", 4)
+            }
+            return .state(.confirm(app: app, heard: heard))
+        }
+        if let s = ScopeLock.shared.current, s.bundleID != "com.apple.finder" {
+            return .say("Blocked: Autopilot is locked to \(s.shortTitle).", 4)
+        }
         if let p = findFolder(name) { return .state(.confirmPath(path: p, heard: heard)) }
         // a file is only SHOWN in Finder (never opened or run) so a script can never start by a misheard word
         if let f = findFile(name) { return .state(.confirmReveal(path: f, heard: heard)) }
@@ -895,7 +985,8 @@ final class VoiceController {
         var who = model
         lastBrainError = nil
         if agent.screenToCloud, CGPreflightScreenCaptureAccess(), let shot = captureScreen().0 {
-            let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap { $0.localizedName }.joined(separator: ", ")
+            let apps = ScopeLock.shared.current.map { $0.appName }
+                ?? NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap { $0.localizedName }.joined(separator: ", ")
             let withShot = prompt + "\nAn image of the user's screen is attached: use it for context (what is open, which chat or button \"this\" means) and to correct misheard app names. Running apps: \(apps)."
             let res = Brain.askWithImage(withShot, jpeg: shot, json: true)
             reply = res.0; lastBrainError = res.1
@@ -926,8 +1017,15 @@ final class VoiceController {
         }
         var data: Data? = ScreenGrab.capture(maxWidth: 1280)?.jpeg
         if data == nil {
+            var captureArgs = ["-x", "-t", "jpg"]
+            if let s = ScopeLock.shared.current {
+                guard s.mode == .window, let wid = s.windowID else {
+                    return (nil, .say("Locked app window could not be captured.", 4))
+                }
+                captureArgs = ["-x", "-l", "\(wid)", "-t", "jpg"]
+            }
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("autopilot-screen.jpg").path
-            let cap = Process(); cap.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture"); cap.arguments = ["-x", "-t", "jpg", tmp]
+            let cap = Process(); cap.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture"); cap.arguments = captureArgs + [tmp]
             cap.standardOutput = FileHandle.nullDevice; cap.standardError = FileHandle.nullDevice
             let rs = Process(); rs.executableURL = URL(fileURLWithPath: "/usr/bin/sips"); rs.arguments = ["-Z", "1280", tmp]
             rs.standardOutput = FileHandle.nullDevice; rs.standardError = FileHandle.nullDevice
@@ -1184,13 +1282,36 @@ final class VoiceController {
 
     private func perform(_ it: Suggestion) {
         timeout?.cancel()
+        if let s = ScopeLock.shared.current {
+            switch it.intent {
+            case "open_app":
+                if !ScopeLock.shared.matchesLockedApp(it.target, scope: s) {
+                    say("Blocked: locked to \(s.shortTitle).", seconds: 4); return
+                }
+            case "quit_app", "open_folder", "select_file", "trash_file":
+                say("Blocked: locked to \(s.shortTitle).", seconds: 4); return
+            default:
+                break
+            }
+        }
         Journal.shared.log(heard: lastHeard, action: it.intent.replacingOccurrences(of: "_", with: " "), target: it.path.isEmpty ? it.target : it.path, result: "done")
         func run(_ args: [String]) { let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = args; try? p.run() }
         switch it.intent {
         case "open_app": run(["-a", it.target]); say("Opened \(it.target)", seconds: 2)
         case "open_url":
             if let u = URL(string: it.path), ["https", "http"].contains(u.scheme?.lowercased() ?? "") {
-                NSWorkspace.shared.open(u)
+                if let s = ScopeLock.shared.current {
+                    guard ScopeLock.shared.isLockedToBrowser(s) else {
+                        say("Blocked: locked to \(s.shortTitle).", seconds: 4); return
+                    }
+                    if let appURL = NSRunningApplication(processIdentifier: s.pid)?.bundleURL {
+                        NSWorkspace.shared.open([u], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+                    } else {
+                        say("Blocked: locked browser is not running.", seconds: 4); return
+                    }
+                } else {
+                    NSWorkspace.shared.open(u)
+                }
                 say("Opened \(it.target)", seconds: 2)
             } else {
                 say("Blocked unsafe URL.", seconds: 3)
@@ -1303,6 +1424,9 @@ final class VoiceController {
         learnFrom(agent.voice)
         if case .confirmQuit(let app, _) = agent.voice, !agent.stopped {
             timeout?.cancel()
+            if let s = ScopeLock.shared.current {
+                return say("Blocked: Autopilot is locked to \(s.shortTitle).", seconds: 4)
+            }
             // polite quit: the app itself asks to save unsaved work. Never a force-quit.
             let quit = { [weak self] in
                 NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.terminate()
@@ -1317,12 +1441,18 @@ final class VoiceController {
         }
         if case .confirmReveal(let path, _) = agent.voice, !agent.stopped {
             timeout?.cancel()
+            if let s = ScopeLock.shared.current, s.bundleID != "com.apple.finder" {
+                return say("Blocked: Autopilot is locked to \(s.shortTitle).", seconds: 4)
+            }
             let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-R", path]   // select in Finder, nothing is opened
             try? p.run()
             return say("Selected \((path as NSString).lastPathComponent)", seconds: 2)
         }
         if case .confirmPath(let path, _) = agent.voice, !agent.stopped {
             timeout?.cancel()
+            if let s = ScopeLock.shared.current, s.bundleID != "com.apple.finder" {
+                return say("Blocked: Autopilot is locked to \(s.shortTitle).", seconds: 4)
+            }
             let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = [path]   // folders and disks only
             try? p.run()
             return say("Opened \((path as NSString).lastPathComponent)", seconds: 2)
@@ -1330,13 +1460,24 @@ final class VoiceController {
         if case .confirmURL(let title, let urlStr, _) = agent.voice, !agent.stopped {
             timeout?.cancel()
             if let u = URL(string: urlStr), let sc = u.scheme?.lowercased(), (sc == "https" || sc == "http") {
-                NSWorkspace.shared.open(u)
+                if let s = ScopeLock.shared.current {
+                    guard ScopeLock.shared.isLockedToBrowser(s),
+                          let appURL = NSRunningApplication(processIdentifier: s.pid)?.bundleURL else {
+                        return say("Blocked: locked to \(s.shortTitle).", seconds: 4)
+                    }
+                    NSWorkspace.shared.open([u], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+                } else {
+                    NSWorkspace.shared.open(u)
+                }
                 return say("Opened \(title)", seconds: 2)
             }
             return say("Blocked unsafe URL.", seconds: 3)
         }
         guard case .confirm(let app, _) = agent.voice, !agent.stopped else { return }
         timeout?.cancel()
+        if !ScopeLock.shared.matchesLockedApp(app) {
+            return say("Blocked: Autopilot is locked to \(ScopeLock.shared.current?.shortTitle ?? "another app").", seconds: 4)
+        }
         if DockLaunch.open(app, then: { [weak self] in self?.say("Opened \(app)", seconds: 2) }) { return }
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-a", app]
         try? p.run()
