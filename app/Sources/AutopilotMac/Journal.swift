@@ -133,7 +133,8 @@ struct HistoryPane: View {
                         }
                         Spacer()
                         Button { j.delete(r.id) } label: { Image(systemName: "trash").foregroundStyle(.secondary) }.buttonStyle(.plain)
-                    }.padding(.horizontal, 14).padding(.vertical, 7)
+                    }.padding(.horizontal, 14).padding(.vertical, 8)
+                    Divider().opacity(0.45)
                 }
                 HStack {
                     Button("Refresh") { j.reload(); j.touch() }

@@ -1,13 +1,66 @@
+import AppKit
 import SwiftUI
 import Carbon.HIToolbox
+
+/// NSHostingView for transparent HUD panels:
+/// 1) Ignores mouse clicks inside outer shadow-bleed margins (`hitInsets`) so shadows never block apps underneath.
+/// 2) Notifies `onLayoutSizeChange` on the exact frame SwiftUI updates intrinsic content size (zero stale/clipped panel frames).
+final class HUDHostingView<Content: View>: NSHostingView<Content> {
+    var hitInsets = NSEdgeInsets()
+    var onLayoutSizeChange: ((CGSize) -> Void)?
+    private var lastReportedSize: CGSize = .zero
+
+    override func layout() {
+        super.layout()
+        let fit = fittingSize
+        if abs(fit.width - lastReportedSize.width) >= 0.5 || abs(fit.height - lastReportedSize.height) >= 0.5 {
+            lastReportedSize = fit
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.onLayoutSizeChange?(self.fittingSize)
+            }
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = superview != nil ? convert(point, from: superview) : point
+        let minY = isFlipped ? hitInsets.top : hitInsets.bottom
+        let maxY = bounds.height - (isFlipped ? hitInsets.bottom : hitInsets.top)
+        let active = NSRect(
+            x: hitInsets.left,
+            y: minY,
+            width: max(0, bounds.width - hitInsets.left - hitInsets.right),
+            height: max(0, maxY - minY)
+        )
+        guard active.contains(local) else { return nil }
+        return super.hitTest(point)
+    }
+}
 
 /// Always-visible, clickable STOP pill (top-center of the screen) while the agent cursor is on screen.
 /// Also registers a global hotkey (Option+Esc) that stops everything; needs no macOS permission.
 struct StopBadgeView: View {
+    static let shadowPad = NSEdgeInsets(top: 18, left: 22, bottom: 24, right: 22)
+
     @ObservedObject var agent: AgentModel
     @State private var pulse = false
 
     private var isAnswer: Bool { if case .answer = agent.voice { return true }; return false }
+
+    private var isExpandedCard: Bool {
+        if isAnswer { return true }
+        if case .thinking = agent.voice, agent.shot != nil { return true }
+        if case .suggest = agent.voice, agent.planGoal == nil { return true }
+        if case .countdown = agent.voice { return true }
+        if agent.voice.heard != nil && !agent.stopped { return true }
+        return wrapsTitle
+    }
+
+    private var wrapsTitle: Bool {
+        guard !isAnswer else { return true }
+        let w = (title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width
+        return w > 420
+    }
 
     private var title: String {
         if agent.stopped { return "Stopped" }
@@ -55,6 +108,8 @@ struct StopBadgeView: View {
     }
 
     var body: some View {
+        let corner: CGFloat = isExpandedCard ? 16 : 18.5
+        let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
         HStack(spacing: 10) {
             leadingIcon
             VStack(alignment: .leading, spacing: 2) {
@@ -98,11 +153,11 @@ struct StopBadgeView: View {
                         ProgressView(value: agent.countdown).progressViewStyle(.linear).tint(.green).frame(width: 190)
                     }
                 } else {
-                Text(title).font(.system(size: 12, weight: .medium))
-                    .lineLimit(isAnswer ? 10 : 2)
-                    .multilineTextAlignment(.leading)
-                    .frame(width: isAnswer ? 470 : nil, alignment: .leading)     // fixed width so the height is computed correctly
-                    .fixedSize(horizontal: !isAnswer, vertical: true)
+                    Text(title).font(.system(size: 12, weight: .medium))
+                        .lineLimit(isAnswer ? 10 : 2)
+                        .multilineTextAlignment(.leading)
+                        .frame(width: isAnswer ? 470 : (wrapsTitle ? 420 : nil), alignment: .leading)
+                        .fixedSize(horizontal: !isAnswer && !wrapsTitle, vertical: true)
                 }
             }
             if !agent.stopped {
@@ -152,9 +207,16 @@ struct StopBadgeView: View {
             }
         }
         .padding(.horizontal, 13).padding(.vertical, 8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
-        .shadow(color: .black.opacity(0.22), radius: 10, y: 3)
+        .background(.regularMaterial, in: shape)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+        .shadow(color: .black.opacity(0.18), radius: 9, x: 0, y: 3)
+        .padding(EdgeInsets(
+            top: Self.shadowPad.top,
+            leading: Self.shadowPad.left,
+            bottom: Self.shadowPad.bottom,
+            trailing: Self.shadowPad.right
+        ))
         .fixedSize()
         .onAppear { pulse = true }
     }
@@ -180,9 +242,11 @@ extension VoiceState {
 
 final class StopBadge {
     private var panel: NSPanel?
+    private var hostView: HUDHostingView<StopBadgeView>?
     private var hideWork: DispatchWorkItem?
     private let agent: AgentModel
     var cursorPoint: (() -> CGPoint?)?
+    var onFrameChange: (() -> Void)?
     private var follow: Timer?
     private var lastCursorPos: CGPoint?
     private var lastVoiceState: VoiceState?
@@ -213,8 +277,11 @@ final class StopBadge {
 
     init(agent: AgentModel) {
         self.agent = agent
-        let host = NSHostingView(rootView: StopBadgeView(agent: agent))
-        host.frame = CGRect(origin: .zero, size: host.fittingSize.width > 0 ? host.fittingSize : CGSize(width: 260, height: 36))
+        let host = HUDHostingView(rootView: StopBadgeView(agent: agent))
+        host.hitInsets = StopBadgeView.shadowPad
+        let pad = StopBadgeView.shadowPad
+        let fallbackSize = CGSize(width: 260 + pad.left + pad.right, height: 36 + pad.top + pad.bottom)
+        host.frame = CGRect(origin: .zero, size: host.fittingSize.width > 0 ? host.fittingSize : fallbackSize)
         let p = NSPanel(contentRect: host.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.contentView = host
         p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false
@@ -223,12 +290,35 @@ final class StopBadge {
         p.hidesOnDeactivate = false
         p.isMovableByWindowBackground = false
         panel = p
+        hostView = host
+        host.onLayoutSizeChange = { [weak self] _ in
+            guard let self = self, let p = self.panel, p.isVisible else { return }
+            self.place(p, resize: true)
+        }
     }
 
-    var frame: NSRect? { (panel?.isVisible ?? false) ? panel?.frame : nil }
+    /// Visual pill rect in screen coordinates (excluding transparent shadow-bleed margins).
+    var frame: NSRect? {
+        guard let p = panel, p.isVisible else { return nil }
+        let pad = StopBadgeView.shadowPad
+        return NSRect(
+            x: p.frame.minX + pad.left,
+            y: p.frame.minY + pad.bottom,
+            width: max(0, p.frame.width - pad.left - pad.right),
+            height: max(0, p.frame.height - pad.top - pad.bottom)
+        )
+    }
+
+    func refreshLayout() {
+        if let p = panel, p.isVisible {
+            place(p, resize: true)
+        }
+    }
+
     /// The plate changes size when content arrives (screenshot, answer): re-centre a few times while it settles.
     func relayout() {
-        for d in [0.03, 0.15, 0.4, 0.8] { DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in if let p = self?.panel, p.isVisible { self?.place(p, resize: true) } } }
+        refreshLayout()
+        for d in [0.04, 0.18, 0.45] { DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in self?.refreshLayout() } }
     }
 
     /// active: agent cursor is on screen. stopped: show "Stopped" for 2 s, then hide.
@@ -253,29 +343,40 @@ final class StopBadge {
 
     private func place(_ p: NSPanel, resize: Bool = true) {
         guard let s = NSScreen.active ?? NSScreen.main else { return }
-        if resize, let host = p.contentView as? NSHostingView<StopBadgeView> {
+        let pad = StopBadgeView.shadowPad
+        if resize, let host = hostView {
             host.layoutSubtreeIfNeeded()
             let f = host.fittingSize
-            p.setContentSize(CGSize(width: max(f.width, 60), height: max(f.height, 36)))
+            p.setContentSize(CGSize(
+                width: max(f.width, 60 + pad.left + pad.right),
+                height: max(f.height, 34 + pad.top + pad.bottom)
+            ))
         }
         let f = s.visibleFrame
+        let vw = max(60, p.frame.width - pad.left - pad.right)
+        let vh = max(34, p.frame.height - pad.top - pad.bottom)
         if agent.voice.nearCursor, !agent.stopped, let c = cursorPoint?() {
             // right of the orb (flips to the left near the edge), top of the bubble just above the orb's centre
-            let w = p.frame.width, h = p.frame.height, sf = s.frame
-            var x = sf.minX + c.x + 26
-            if x + w > f.maxX - 8 { x = sf.minX + c.x - 26 - w }
-            x = max(f.minX + 8, min(x, f.maxX - w - 8))
-            var y = sf.maxY - c.y + 14 - h
-            y = max(f.minY + 70, min(y, f.maxY - h - 8))
-            p.setFrameOrigin(CGPoint(x: x, y: y))
+            let sf = s.frame
+            var vx = sf.minX + c.x + 26
+            if vx + vw > f.maxX - 8 { vx = sf.minX + c.x - 26 - vw }
+            vx = max(f.minX + 8, min(vx, f.maxX - vw - 8))
+            var vy = sf.maxY - c.y + 14 - vh
+            vy = max(f.minY + 70, min(vy, f.maxY - vh - 8))
+            p.setFrameOrigin(CGPoint(x: vx - pad.left, y: vy - pad.bottom))
+            onFrameChange?()
             return
         }
-        p.setFrameOrigin(CGPoint(x: f.midX - p.frame.width / 2, y: f.maxY - p.frame.height - 8))
+        let vx = f.midX - vw / 2
+        let vy = f.maxY - vh - 8
+        p.setFrameOrigin(CGPoint(x: vx - pad.left, y: vy - pad.bottom))
+        onFrameChange?()
     }
 }
 
 /// Bottom-of-screen cheat sheet: which keys work RIGHT NOW. Click-through, never takes focus.
 struct HintBarView: View {
+    static let shadowPad = NSEdgeInsets(top: 12, left: 16, bottom: 16, right: 16)
     @ObservedObject var agent: AgentModel
     private var items: [(keys: [String], label: String)] {
         let talk = agent.talkKey.label, stop = agent.stopKey.label
@@ -310,29 +411,40 @@ struct HintBarView: View {
                 }
                 .padding(.horizontal, 9).padding(.vertical, 4)
                 .background(.regularMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14)))
+                .clipShape(Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.13), lineWidth: 1))
                 .foregroundStyle(.primary.opacity(0.9))
-                .shadow(color: .black.opacity(0.18), radius: 5, y: 2)
+                .shadow(color: .black.opacity(0.15), radius: 5, x: 0, y: 2)
             }
         }
+        .padding(EdgeInsets(
+            top: Self.shadowPad.top,
+            leading: Self.shadowPad.left,
+            bottom: Self.shadowPad.bottom,
+            trailing: Self.shadowPad.right
+        ))
         .fixedSize()
     }
 }
 
 final class HintBar {
     private let panel: NSPanel
-    private let host: NSHostingView<HintBarView>
+    private let host: HUDHostingView<HintBarView>
     init(agent: AgentModel) {
-        host = NSHostingView(rootView: HintBarView(agent: agent))
-        panel = NSPanel(contentRect: CGRect(origin: .zero, size: CGSize(width: 400, height: 30)), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        host = HUDHostingView(rootView: HintBarView(agent: agent))
+        host.hitInsets = HintBarView.shadowPad
+        panel = NSPanel(contentRect: CGRect(origin: .zero, size: CGSize(width: 432, height: 56)), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = host
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
         panel.ignoresMouseEvents = true                  // purely informational
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.hidesOnDeactivate = false
+        host.onLayoutSizeChange = { [weak self] _ in
+            self?.placeIfActive()
+        }
     }
-    var frameBottom: CGFloat? { panel.isVisible ? panel.frame.minY : nil }
+    var frameBottom: CGFloat? { panel.isVisible ? (panel.frame.minY + HintBarView.shadowPad.bottom) : nil }
     var anchor: (() -> NSRect?)?                         // the dialog plate: the keys sit right under it
     private var active = false
     func update(active: Bool) {
@@ -341,19 +453,30 @@ final class HintBar {
         place(); panel.orderFrontRegardless()
         relayout()
     }
+    func placeIfActive() {
+        if active && panel.isVisible { place() }
+    }
     func relayout() {
-        for d in [0.03, 0.15, 0.4, 0.8] { DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in if self?.active == true { self?.place() } } }
+        placeIfActive()
+        for d in [0.04, 0.18, 0.45] { DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in self?.placeIfActive() } }
     }
     private func place() {
         guard let s = NSScreen.active ?? NSScreen.main else { return }
+        let pad = HintBarView.shadowPad
         host.layoutSubtreeIfNeeded()
         let f = host.fittingSize
-        panel.setContentSize(CGSize(width: max(f.width, 60), height: max(f.height, 26)))
+        panel.setContentSize(CGSize(
+            width: max(f.width, 60 + pad.left + pad.right),
+            height: max(f.height, 24 + pad.top + pad.bottom)
+        ))
         let v = s.visibleFrame
+        let vh = max(24, panel.frame.height - pad.top - pad.bottom)
         if let a = anchor?(), a.height > 0 {
-            panel.setFrameOrigin(CGPoint(x: a.midX - panel.frame.width / 2, y: a.minY - panel.frame.height - 8))
+            let vy = a.minY - vh - 8
+            panel.setFrameOrigin(CGPoint(x: a.midX - panel.frame.width / 2, y: vy - pad.bottom))
         } else {
-            panel.setFrameOrigin(CGPoint(x: v.midX - panel.frame.width / 2, y: v.maxY - panel.frame.height - 52))
+            let vy = v.maxY - vh - 52
+            panel.setFrameOrigin(CGPoint(x: v.midX - panel.frame.width / 2, y: vy - pad.bottom))
         }
     }
 }
@@ -562,38 +685,53 @@ struct PlanView: View {
             }
             .padding(20).frame(width: 520)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
-            .shadow(radius: 24, y: 8)
-            .padding(30)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+            .shadow(color: .black.opacity(0.24), radius: 18, x: 0, y: 6)
+            .padding(EdgeInsets(top: 32, leading: 38, bottom: 44, trailing: 38))
         }
     }
 }
 
 final class PlanWindow {
+    private static let shadowPad = NSEdgeInsets(top: 32, left: 38, bottom: 44, right: 38)
     private let panel: NSPanel
-    private let host: NSHostingView<PlanView>
+    private let host: HUDHostingView<PlanView>
+    private var wantVisible = false
     init(agent: AgentModel) {
-        host = NSHostingView(rootView: PlanView(agent: agent))
-        panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 580, height: 300), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        host = HUDHostingView(rootView: PlanView(agent: agent))
+        host.hitInsets = Self.shadowPad
+        panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 596, height: 340), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = host
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.hidesOnDeactivate = false
+        host.onLayoutSizeChange = { [weak self] _ in
+            guard let self = self, self.wantVisible else { return }
+            self.place()
+        }
     }
     func update(visible: Bool) {
+        wantVisible = visible
         guard visible else { return panel.orderOut(nil) }
-        for d in [0.0, 0.1, 0.3] {
+        place()
+        panel.orderFrontRegardless()
+        for d in [0.05, 0.2] {
             DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
-                guard let self = self, let s = NSScreen.active ?? NSScreen.main else { return }
-                self.host.layoutSubtreeIfNeeded()
-                let f = self.host.fittingSize
-                self.panel.setContentSize(f)
-                let v = s.visibleFrame
-                self.panel.setFrameOrigin(CGPoint(x: v.midX - f.width / 2, y: v.midY - f.height / 2 + 40))
-                self.panel.orderFrontRegardless()
+                guard let self = self, self.wantVisible else { return }
+                self.place()
             }
         }
+    }
+    private func place() {
+        guard let s = NSScreen.active ?? NSScreen.main else { return }
+        host.layoutSubtreeIfNeeded()
+        let f = host.fittingSize
+        guard f.width > 0, f.height > 0 else { return }
+        panel.setContentSize(f)
+        let v = s.visibleFrame
+        panel.setFrameOrigin(CGPoint(x: v.midX - f.width / 2, y: v.midY - f.height / 2 + 40))
     }
 }
 
@@ -740,26 +878,33 @@ struct AccessGateView: View {
             .padding(20)
             .frame(width: 500)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.14)))
-            .shadow(radius: 24, y: 8)
-            .padding(24)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
+            .shadow(color: .black.opacity(0.24), radius: 18, x: 0, y: 6)
+            .padding(EdgeInsets(top: 32, leading: 38, bottom: 44, trailing: 38))
         }
     }
 }
 
 final class AccessGateWindow {
+    private static let shadowPad = NSEdgeInsets(top: 32, left: 38, bottom: 44, right: 38)
     private let panel: NSPanel
-    private let host: NSHostingView<AccessGateView>
+    private let host: HUDHostingView<AccessGateView>
     private var isShown = false
 
     init(agent: AgentModel) {
-        host = NSHostingView(rootView: AccessGateView(agent: agent))
-        panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 548, height: 320), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        host = HUDHostingView(rootView: AccessGateView(agent: agent))
+        host.hitInsets = Self.shadowPad
+        panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 576, height: 360), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = host
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.hidesOnDeactivate = false
+        host.onLayoutSizeChange = { [weak self] _ in
+            guard let self = self, self.isShown else { return }
+            self.place(keepTopAnchor: true)
+        }
     }
 
     func update(visible: Bool) {
@@ -770,16 +915,26 @@ final class AccessGateWindow {
             }
             return
         }
-        guard !isShown else { return }
+        let firstShow = !isShown
         isShown = true
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isShown, let s = NSScreen.active ?? NSScreen.main else { return }
-            self.host.layoutSubtreeIfNeeded()
-            let f = self.host.fittingSize
-            self.panel.setContentSize(CGSize(width: max(f.width, 500), height: max(f.height, 240)))
-            let v = s.visibleFrame
-            self.panel.setFrameOrigin(CGPoint(x: v.midX - self.panel.frame.width / 2, y: v.midY - self.panel.frame.height / 2 + 30))
-            self.panel.orderFrontRegardless()
+            guard let self = self, self.isShown else { return }
+            self.place(keepTopAnchor: !firstShow)
+            if firstShow { self.panel.orderFrontRegardless() }
         }
+    }
+
+    private func place(keepTopAnchor: Bool) {
+        guard let s = NSScreen.active ?? NSScreen.main else { return }
+        let pad = Self.shadowPad
+        let prevMaxY = panel.frame.maxY
+        host.layoutSubtreeIfNeeded()
+        let f = host.fittingSize
+        let w = max(f.width, 500 + pad.left + pad.right)
+        let h = max(f.height, 220 + pad.top + pad.bottom)
+        panel.setContentSize(CGSize(width: w, height: h))
+        let v = s.visibleFrame
+        let y = (keepTopAnchor && panel.isVisible) ? (prevMaxY - h) : (v.midY - h / 2 + 30)
+        panel.setFrameOrigin(CGPoint(x: v.midX - w / 2, y: max(v.minY + 8, min(v.maxY - h - 8, y))))
     }
 }

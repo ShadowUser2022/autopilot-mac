@@ -21,10 +21,12 @@ final class OverlayWindow: NSWindow {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         let v = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
         v.wantsLayer = true
+        v.layer?.contentsScale = screen.backingScaleFactor
         contentView = v
         setFrame(screen.frame, display: true)
     }
     func sync(to screen: NSScreen) {
+        contentView?.layer?.contentsScale = screen.backingScaleFactor
         if frame != screen.frame {
             setFrame(screen.frame, display: true)
             contentView?.frame = NSRect(origin: .zero, size: screen.frame.size)

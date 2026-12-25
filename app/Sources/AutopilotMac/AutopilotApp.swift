@@ -79,7 +79,15 @@ struct AutopilotApp: App {
                 }
                 Picker("Brain", selection: $agent.brain) { ForEach(Brain.options, id: \.id) { Text($0.name).tag($0.id) } }
             }
-            Button("Settings…") { NSApp.activate(ignoringOtherApps: true); openWindow(id: "settings") }.keyboardShortcut(",")
+            Button("Settings…") {
+                openWindow(id: "settings")
+                DispatchQueue.main.async {
+                    NSApp.activate(ignoringOtherApps: true)
+                    for w in NSApp.windows where w.title == "Autopilot Settings" {
+                        w.makeKeyAndOrderFront(nil)
+                    }
+                }
+            }.keyboardShortcut(",")
             Divider()
             Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
         }

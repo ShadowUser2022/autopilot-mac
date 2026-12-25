@@ -246,6 +246,7 @@ struct SettingsView: View {
                 .padding(.horizontal, 26).padding(.vertical, 22)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .id(tab)
         }
         .frame(width: 760, height: 560)
         .task { await s.refresh() }
@@ -256,12 +257,12 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8).fill(LinearGradient(colors: [Color(white: 0.12), Color(white: 0.04)], startPoint: .top, endPoint: .bottom))
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(LinearGradient(colors: [Color(white: 0.14), Color(white: 0.05)], startPoint: .top, endPoint: .bottom))
                     Image(systemName: "cursorarrow").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color(red: 0.5, green: 0.9, blue: 1))
-                }.frame(width: 30, height: 30).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.12)))
+                }.frame(width: 30, height: 30).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.16)))
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Autopilot").font(.system(size: 13, weight: .semibold))
-                    Text("v0.3 · local").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("v0.4 · \(agent.brain == "agy" ? "Antigravity" : (agent.brain == "claude" ? "Claude" : "Custom"))").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }.padding(.horizontal, 8).padding(.bottom, 14).padding(.top, 4)
             ForEach(SettingsTab.allCases) { t in
@@ -605,6 +606,7 @@ struct WordsPane: View {
     @State private var said = ""
     @State private var meant = ""
     @State private var word = ""
+    @State private var confirmErase = false
     var body: some View {
         Card {
             SettingRow(symbol: "brain", title: "Learn from my confirmations", subtitle: "After OK / Enter it remembers the real name; Esc teaches nothing") {
@@ -615,13 +617,14 @@ struct WordsPane: View {
             }
         }.padding(.bottom, 14)
         Card {
-            SettingRow(symbol: "arrow.left.arrow.right", title: "Corrections", subtitle: lex.fixes.isEmpty ? "None yet. Added automatically, or add your own." : "“heard” becomes “meant”", divider: false) { EmptyView() }
+            SettingRow(symbol: "arrow.left.arrow.right", title: "Corrections", subtitle: lex.fixes.isEmpty ? "None yet. Added automatically, or add your own." : "“heard” becomes “meant”", divider: !lex.fixes.isEmpty) { EmptyView() }
             ForEach(lex.fixes) { f in
                 HStack {
                     Text("“\(f.said)”  →  \(f.meant)").font(.system(size: 12)).lineLimit(1)
                     Spacer()
                     Button { lex.removeFix(f) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain)
-                }.padding(.horizontal, 14).padding(.vertical, 4)
+                }.padding(.horizontal, 14).padding(.vertical, 6)
+                Divider().opacity(0.45)
             }
             HStack {
                 TextField("heard", text: $said).textFieldStyle(.roundedBorder)
@@ -634,13 +637,18 @@ struct WordsPane: View {
             SettingRow(symbol: "textformat", title: "My words", subtitle: lex.words.isEmpty ? "Names of your apps, folders and files help Whisper hear them." : "\(lex.words.count) words are sent to Whisper as hints (on this Mac)", divider: false) { EmptyView() }
             if !lex.words.isEmpty {
                 Text(lex.words.suffix(40).reversed().joined(separator: "  ·  ")).font(.system(size: 11.5)).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 8)
             }
+            Divider().opacity(0.45)
             HStack {
                 TextField("Add a word or name", text: $word).textFieldStyle(.roundedBorder)
                 Button("Add") { lex.addWord(word); word = "" }.disabled(word.isEmpty)
-                Button("Erase everything", role: .destructive) { lex.eraseAll() }.disabled(lex.fixes.isEmpty && lex.words.isEmpty)
+                Spacer(minLength: 12)
+                Button("Erase everything…", role: .destructive) { confirmErase = true }.disabled(lex.fixes.isEmpty && lex.words.isEmpty)
             }.padding(14)
+        }
+        .confirmationDialog("Erase all learned words and corrections? This cannot be undone.", isPresented: $confirmErase) {
+            Button("Erase everything", role: .destructive) { lex.eraseAll() }
         }
     }
 }

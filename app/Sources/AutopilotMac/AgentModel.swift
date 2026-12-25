@@ -664,11 +664,13 @@ final class AgentModel: ObservableObject {
             rootLayer.addSublayer(badgeBg)
             somLayers.append(badgeBg)
 
+            let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
+            let lineH = ceil(badgeFont.ascender - badgeFont.descender)
             let txt = CATextLayer()
-            txt.frame = CGRect(x: bx, y: by + 1, width: bw, height: bh - 2)
+            txt.frame = CGRect(x: bx, y: by + floor((bh - lineH) / 2), width: bw, height: lineH + 1)
             txt.string = "\(idx + 1)"
-            txt.font = NSFont.systemFont(ofSize: 11, weight: .bold)
-            txt.fontSize = 11
+            txt.font = badgeFont
+            txt.fontSize = 10.5
             txt.alignmentMode = .center
             txt.foregroundColor = NSColor.white.cgColor
             txt.contentsScale = scale
@@ -728,14 +730,21 @@ final class AgentModel: ObservableObject {
         let pillW = min(284, max(96, ceil(measured.width) + 24))
         let pillH = max(32, ceil(measured.height) + 14)
 
+        let vis = screen.visibleFrame
+        let sf = screen.frame
+        let minX = max(16, vis.minX - sf.minX + 16)
+        let maxX = min(W - 16, vis.maxX - sf.minX - 16)
+        let minY = max(16, vis.minY - sf.minY + 16)
+        let maxY = min(H - 16, vis.maxY - sf.minY - 12)
+
         let goRight = target.midX < W * 0.62
         let goDown = target.midY > H * 0.38
         var pillX = goRight ? (target.maxX + 64) : (target.minX - 64 - pillW)
-        if pillX < 16 || pillX + pillW > W - 16 {
-            pillX = max(16, min(W - pillW - 16, target.midX - pillW / 2))
+        if pillX < minX || pillX + pillW > maxX {
+            pillX = max(minX, min(maxX - pillW, target.midX - pillW / 2))
         }
         var pillY = goDown ? (target.minY - 68 - pillH) : (target.maxY + 68)
-        pillY = max(24, min(H - pillH - 24, pillY))
+        pillY = max(minY, min(maxY - pillH, pillY))
         let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
 
         func edgePoint(of rect: CGRect, toward p: CGPoint) -> CGPoint {
@@ -827,8 +836,9 @@ final class AgentModel: ObservableObject {
         rootLayer.addSublayer(pillBg)
         calloutLayers.append(pillBg)
 
+        let textH = ceil(measured.height)
         let txt = CATextLayer()
-        txt.frame = pillRect.insetBy(dx: 12, dy: 7)
+        txt.frame = CGRect(x: pillRect.minX + 12, y: pillRect.minY + floor((pillH - textH) / 2), width: pillW - 24, height: textH + 2)
         txt.string = caption
         txt.font = font
         txt.fontSize = 13
@@ -1001,8 +1011,14 @@ final class AgentModel: ObservableObject {
         b.cursorPoint = { [weak self] in self?.cursorLivePoint }
         let h = HintBar(agent: self); hints = h
         h.anchor = { [weak b] in b?.frame }
+        b.onFrameChange = { [weak h] in h?.placeIfActive() }
         let pw = PlanWindow(agent: self); planWin = pw
         let aw = AccessGateWindow(agent: self); accessWin = aw
+        $status.removeDuplicates()
+            .sink { [weak self] _ in DispatchQueue.main.async {
+                self?.badge?.refreshLayout()
+            } }
+            .store(in: &bag)
         Publishers.CombineLatest3($cursorVisible, $stopped, $voice)
             .sink { [weak self] _, stopped, voice in DispatchQueue.main.async {
                 guard let self = self else { return }
