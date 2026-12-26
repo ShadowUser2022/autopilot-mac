@@ -327,6 +327,12 @@ enum Biometric {
 
     static func formattedGrace(_ seconds: Int) -> String {
         let s = max(0, seconds)
+        if s > 3600 {
+            let totalMin = (s + 59) / 60
+            let h = totalMin / 60
+            let m = totalMin % 60
+            return m == 0 ? "\(h)ч" : "\(h)ч \(m)м"
+        }
         if s >= 60 { return "\((s + 59) / 60)м" }
         return "\(s)с"
     }
@@ -361,7 +367,7 @@ enum Biometric {
 
     static func armPublishingGrace(seconds: Int, forPID pid: pid_t?, appName: String = "") {
         guard seconds > 0, let pid = pid else { return }
-        let clamped = min(max(seconds, 5), 3600)
+        let clamped = min(max(seconds, 5), 18000)
         let work = {
             installSafetyObservers()
             graceUntil = Date().addingTimeInterval(TimeInterval(clamped))

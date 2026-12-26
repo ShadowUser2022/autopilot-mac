@@ -57,6 +57,8 @@ struct AutopilotApp: App {
                 Button("Unlock for 15s (Touch ID)…") { agent.requestTimedPublishingGrace(seconds: 15) }
                 Button("Unlock for 1 min (Touch ID)…") { agent.requestTimedPublishingGrace(seconds: 60) }
                 Button("Unlock for 1 hour (Touch ID)…") { agent.requestTimedPublishingGrace(seconds: 3600) }
+                Button("Unlock for 4 hours (Touch ID)…") { agent.requestTimedPublishingGrace(seconds: 14400) }
+                Button("Unlock for 5 hours (Touch ID)…") { agent.requestTimedPublishingGrace(seconds: 18000) }
             }
             Picker("Mode", selection: Binding(get: { agent.executionMode }, set: { agent.requestExecutionMode($0) })) {
                 ForEach(ExecutionMode.allCases, id: \.self) { Text($0.title).tag($0) }

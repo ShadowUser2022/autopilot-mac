@@ -1353,7 +1353,7 @@ final class AgentModel: ObservableObject {
         let dialogPdfRisky = Guard.classifyAction(pdfUpload, targetRole: "AXTextField", targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", appName: "Safari", isInsideFileDialog: true) == .risky
         let dialogPdfNoGrace = !Guard.canUsePublishingGrace(pdfUpload, targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", isInsideFileDialog: true)
         let dialogMp4Medium = Guard.classifyAction(mp4Upload, targetRole: "AXTextField", targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", appName: "Safari", isInsideFileDialog: true) == .medium
-        let graceLabelOK = Biometric.formattedGrace(3600) == "60м" && Biometric.formattedGrace(45) == "45с" && Guard.isNeverApp(bundleID: "", appName: "Keychain Access")
+        let graceLabelOK = Biometric.formattedGrace(3600) == "60м" && Biometric.formattedGrace(14400) == "4ч" && Biometric.formattedGrace(18000) == "5ч" && Biometric.formattedGrace(45) == "45с" && Guard.isNeverApp(bundleID: "", appName: "Keychain Access")
         out.append(["name": "publishing_grace_and_upload_guard", "ok": gracePubOK && graceDelBlocked && graceTermBlocked && dialogRightBlocked && dialogPdfRisky && dialogPdfNoGrace && dialogMp4Medium && graceLabelOK])
 
         // 10. Default app + 5s access policy
@@ -1399,9 +1399,10 @@ final class AgentModel: ObservableObject {
             return
         }
         let name = app.localizedName ?? "App"
-        Biometric.require(reason: "enable \(seconds)s publishing grace for \(name)", forPID: app.processIdentifier, graceSeconds: { seconds }) { [weak self] ok in
+        let label = Biometric.formattedGrace(seconds)
+        Biometric.require(reason: "enable \(label) publishing grace for \(name)", forPID: app.processIdentifier, graceSeconds: { seconds }) { [weak self] ok in
             if ok {
-                self?.status = "Touch ID grace active (\(seconds)s) for \(name)"
+                self?.status = "Touch ID grace active (\(label)) for \(name)"
             }
         }
     }

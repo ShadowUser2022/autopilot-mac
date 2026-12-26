@@ -197,6 +197,12 @@ struct StopBadgeView: View {
                         pill("+1ч", agent.touchIDGraceChoice == 3600 ? .blue : .secondary) {
                             agent.touchIDGraceChoice = 3600
                         }
+                        pill("+4ч", agent.touchIDGraceChoice == 14400 ? .blue : .secondary) {
+                            agent.touchIDGraceChoice = 14400
+                        }
+                        pill("+5ч", agent.touchIDGraceChoice == 18000 ? .blue : .secondary) {
+                            agent.touchIDGraceChoice = 18000
+                        }
                     } else if agent.touchIDGraceRemaining > 0 {
                         pill("Touch ID \(Biometric.formattedGrace(agent.touchIDGraceRemaining)) ×", .green) {
                             Biometric.revokeGrace()
@@ -829,7 +835,7 @@ struct AccessGateView: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    ForEach([(0, "1 раз"), (15, "+15с"), (60, "+1м"), (3600, "+1ч")], id: \.0) { secs, label in
+                    ForEach([(0, "1 раз"), (15, "+15с"), (60, "+1м"), (3600, "+1ч"), (14400, "+4ч"), (18000, "+5ч")], id: \.0) { secs, label in
                         Button {
                             agent.accessPrompt?.graceSeconds = secs
                         } label: {
