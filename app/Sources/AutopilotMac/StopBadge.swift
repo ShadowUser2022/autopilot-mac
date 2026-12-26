@@ -44,6 +44,7 @@ struct StopBadgeView: View {
 
     @ObservedObject var agent: AgentModel
     @State private var pulse = false
+    @State private var customGraceSelected = false
 
     private var isAnswer: Bool { if case .answer = agent.voice { return true }; return false }
 
@@ -185,23 +186,35 @@ struct StopBadgeView: View {
                     EmptyView()
                 } else {
                     if agent.touchIDPromptActive {
-                        pill("1 раз", agent.touchIDGraceChoice == 0 ? .blue : .secondary) {
+                        pill("1 раз", !customGraceSelected && agent.touchIDGraceChoice == 0 ? .blue : .secondary) {
+                            customGraceSelected = false
                             agent.touchIDGraceChoice = 0
                         }
-                        pill("+15с", agent.touchIDGraceChoice == 15 ? .blue : .secondary) {
-                            agent.touchIDGraceChoice = 15
-                        }
-                        pill("+1м", agent.touchIDGraceChoice == 60 ? .blue : .secondary) {
+                        pill("1м", !customGraceSelected && agent.touchIDGraceChoice == 60 ? .blue : .secondary) {
+                            customGraceSelected = false
                             agent.touchIDGraceChoice = 60
                         }
-                        pill("+1ч", agent.touchIDGraceChoice == 3600 ? .blue : .secondary) {
+                        pill("15м", !customGraceSelected && agent.touchIDGraceChoice == 900 ? .blue : .secondary) {
+                            customGraceSelected = false
+                            agent.touchIDGraceChoice = 900
+                        }
+                        pill("1ч", !customGraceSelected && agent.touchIDGraceChoice == 3600 ? .blue : .secondary) {
+                            customGraceSelected = false
                             agent.touchIDGraceChoice = 3600
                         }
-                        pill("+4ч", agent.touchIDGraceChoice == 14400 ? .blue : .secondary) {
-                            agent.touchIDGraceChoice = 14400
+                        pill("Своё \(Biometric.formattedGrace(agent.customTouchIDGraceSeconds))", customGraceSelected ? .blue : .secondary) {
+                            customGraceSelected = true
+                            agent.touchIDGraceChoice = agent.customTouchIDGraceSeconds
                         }
-                        pill("+5ч", agent.touchIDGraceChoice == 18000 ? .blue : .secondary) {
-                            agent.touchIDGraceChoice = 18000
+                        if customGraceSelected {
+                            pill("−", .secondary) {
+                                agent.adjustCustomTouchIDGrace(increase: false)
+                                agent.touchIDGraceChoice = agent.customTouchIDGraceSeconds
+                            }
+                            pill("+", .secondary) {
+                                agent.adjustCustomTouchIDGrace(increase: true)
+                                agent.touchIDGraceChoice = agent.customTouchIDGraceSeconds
+                            }
                         }
                     } else if agent.touchIDGraceRemaining > 0 {
                         pill("Touch ID \(Biometric.formattedGrace(agent.touchIDGraceRemaining)) ×", .green) {
@@ -225,6 +238,9 @@ struct StopBadgeView: View {
         ))
         .fixedSize()
         .onAppear { pulse = true }
+        .onChange(of: agent.touchIDPromptActive) { active in
+            if !active { customGraceSelected = false }
+        }
     }
 
     private func pill(_ t: String, _ c: Color, _ action: @escaping () -> Void) -> some View {
@@ -743,6 +759,7 @@ final class PlanWindow {
 
 struct AccessGateView: View {
     @ObservedObject var agent: AgentModel
+    @State private var customAccessGraceSelected = false
 
     private var tileColumns: [GridItem] {
         Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
@@ -830,21 +847,67 @@ struct AccessGateView: View {
                     tileGrid(for: prompt, apps: apps)
                 }
 
-                HStack(spacing: 6) {
-                    Label("Touch ID окно:", systemImage: "touchid")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    ForEach([(0, "1 раз"), (15, "+15с"), (60, "+1м"), (3600, "+1ч"), (14400, "+4ч"), (18000, "+5ч")], id: \.0) { secs, label in
+                VStack(alignment: .leading, spacing: 8) {
+                    let isCustom = ![0, 60, 900, 3600].contains(prompt.graceSeconds) || customAccessGraceSelected
+                    HStack(spacing: 6) {
+                        Label("Touch ID окно:", systemImage: "touchid")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        ForEach([(0, "1 раз"), (60, "1м"), (900, "15м"), (3600, "1ч")], id: \.0) { secs, label in
+                            let selected = !isCustom && prompt.graceSeconds == secs
+                            Button {
+                                customAccessGraceSelected = false
+                                agent.accessPrompt?.graceSeconds = secs
+                            } label: {
+                                Text(label)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .padding(.horizontal, 9).padding(.vertical, 4)
+                                    .background(Capsule().fill(selected ? Color.blue : Color.primary.opacity(0.10)))
+                                    .foregroundStyle(selected ? .white : .primary)
+                            }.buttonStyle(.plain)
+                        }
                         Button {
-                            agent.accessPrompt?.graceSeconds = secs
+                            customAccessGraceSelected = true
+                            agent.accessPrompt?.graceSeconds = agent.customTouchIDGraceSeconds
                         } label: {
-                            Text(label)
+                            Text("Своё \(Biometric.formattedGrace(agent.customTouchIDGraceSeconds))")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .padding(.horizontal, 9).padding(.vertical, 4)
-                                .background(Capsule().fill(prompt.graceSeconds == secs ? Color.blue : Color.primary.opacity(0.10)))
-                                .foregroundStyle(prompt.graceSeconds == secs ? .white : .primary)
+                                .background(Capsule().fill(isCustom ? Color.blue : Color.primary.opacity(0.10)))
+                                .foregroundStyle(isCustom ? .white : .primary)
                         }.buttonStyle(.plain)
+                    }
+                    if isCustom {
+                        HStack(spacing: 8) {
+                            Text("1м")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            Slider(
+                                value: Binding(
+                                    get: { Double(agent.customTouchIDGraceMinutes) },
+                                    set: {
+                                        let m = min(max(Int($0.rounded()), 1), AgentModel.maxCustomTouchIDGraceMinutes)
+                                        agent.customTouchIDGraceMinutes = m
+                                        agent.accessPrompt?.graceSeconds = m * 60
+                                    }
+                                ),
+                                in: 1...Double(AgentModel.maxCustomTouchIDGraceMinutes),
+                                step: 1
+                            )
+                            Text("5ч")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            Stepper("", value: Binding(
+                                get: { agent.customTouchIDGraceMinutes },
+                                set: {
+                                    let m = min(max($0, 1), AgentModel.maxCustomTouchIDGraceMinutes)
+                                    agent.customTouchIDGraceMinutes = m
+                                    agent.accessPrompt?.graceSeconds = m * 60
+                                }
+                            ), in: 1...AgentModel.maxCustomTouchIDGraceMinutes, step: 15)
+                                .labelsHidden()
+                        }
                     }
                 }
 
@@ -880,6 +943,14 @@ struct AccessGateView: View {
                         .tint(.blue)
                     }
                 }
+            }
+            .onChange(of: agent.accessPrompt?.appName) { _ in
+                if agent.accessPrompt?.graceSeconds == 0 {
+                    customAccessGraceSelected = false
+                }
+            }
+            .onChange(of: agent.accessPrompt == nil) { isNil in
+                if isNil { customAccessGraceSelected = false }
             }
             .padding(20)
             .frame(width: 500)

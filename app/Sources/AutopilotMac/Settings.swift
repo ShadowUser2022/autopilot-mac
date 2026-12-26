@@ -365,6 +365,16 @@ struct SettingsView: View {
                     Toggle("", isOn: Binding(get: { agent.strictTouchID }, set: { agent.requestStrictTouchID($0) }))
                         .labelsHidden().toggleStyle(.switch)
                 }
+                SettingRow(symbol: "timer", title: "Custom Touch ID grace (max 5h)",
+                           subtitle: "Default duration for the «Своё» option in Touch ID prompts & menu (\(Biometric.formattedGrace(agent.customTouchIDGraceSeconds)))") {
+                    HStack(spacing: 8) {
+                        Text(Biometric.formattedGrace(agent.customTouchIDGraceSeconds))
+                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                            .frame(minWidth: 52, alignment: .trailing)
+                        Stepper("", value: $agent.customTouchIDGraceMinutes, in: 1...AgentModel.maxCustomTouchIDGraceMinutes, step: 15)
+                            .labelsHidden()
+                    }
+                }
                 SettingRow(symbol: "app.badge.checkmark", title: "Default allowed app",
                            subtitle: "Auto-continues after 5s popup; other apps require Touch ID") {
                     Picker("", selection: Binding(get: { agent.defaultAllowedApp }, set: { agent.requestDefaultAllowedApp($0) })) {

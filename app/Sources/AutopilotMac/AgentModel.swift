@@ -136,9 +136,70 @@ final class AgentModel: ObservableObject {
             SharedConfig.set("strict_touch_id", strictTouchID ? "true" : "false")
         }
     }
+    static let maxCustomTouchIDGraceMinutes = 300 // 5 hours hard cap
     @Published var touchIDPromptActive: Bool = false
     @Published var touchIDGraceChoice: Int = 0
     @Published var touchIDGraceRemaining: Int = 0
+    @Published var customTouchIDGraceMinutes: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "customTouchIDGraceMinutes")
+        return saved > 0 ? min(max(saved, 1), 300) : 120
+    }() {
+        didSet {
+            let clamped = min(max(customTouchIDGraceMinutes, 1), Self.maxCustomTouchIDGraceMinutes)
+            if customTouchIDGraceMinutes != clamped {
+                customTouchIDGraceMinutes = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "customTouchIDGraceMinutes")
+        }
+    }
+    var customTouchIDGraceSeconds: Int { customTouchIDGraceMinutes * 60 }
+
+    func adjustCustomTouchIDGrace(increase: Bool) {
+        let cur = customTouchIDGraceMinutes
+        let next: Int
+        if increase {
+            if cur < 15 { next = 15 }
+            else if cur < 60 { next = ((cur / 15) + 1) * 15 }
+            else { next = ((cur / 30) + 1) * 30 }
+        } else {
+            if cur <= 15 { next = max(1, cur - 5) }
+            else if cur <= 60 { next = ((cur - 1) / 15) * 15 }
+            else { next = ((cur - 1) / 30) * 30 }
+        }
+        customTouchIDGraceMinutes = min(max(next, 1), Self.maxCustomTouchIDGraceMinutes)
+    }
+
+    static func parseGraceMinutes(_ raw: String) -> Int? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: ",", with: ".")
+        guard !s.isEmpty else { return nil }
+        if s.contains(":") {
+            let parts = s.split(separator: ":")
+            if parts.count == 2, let h = Int(parts[0]), let m = Int(parts[1]), h >= 0, m >= 0 {
+                let total = h * 60 + m
+                return total > 0 ? min(total, maxCustomTouchIDGraceMinutes) : nil
+            }
+        }
+        let pattern = #"(\d+(?:\.\d+)?)\s*(ч|h|час[а-я]*|hr[s]?|м|m|мин[а-я]*|min[s]?)?"#
+        guard let rx = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = s as NSString
+        let matches = rx.matches(in: s, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return nil }
+        var total = 0.0
+        for m in matches {
+            let numStr = ns.substring(with: m.range(at: 1))
+            guard let val = Double(numStr) else { continue }
+            let unit = m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)) : ""
+            if unit.hasPrefix("ч") || unit.hasPrefix("h") {
+                total += val * 60.0
+            } else {
+                total += val
+            }
+        }
+        let mins = Int(round(total))
+        guard mins > 0 else { return nil }
+        return min(mins, maxCustomTouchIDGraceMinutes)
+    }
     @Published var defaultSafariOnly: Bool = {
         if UserDefaults.standard.object(forKey: "defaultSafariOnly") == nil { return true }
         return UserDefaults.standard.bool(forKey: "defaultSafariOnly")
@@ -1353,7 +1414,7 @@ final class AgentModel: ObservableObject {
         let dialogPdfRisky = Guard.classifyAction(pdfUpload, targetRole: "AXTextField", targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", appName: "Safari", isInsideFileDialog: true) == .risky
         let dialogPdfNoGrace = !Guard.canUsePublishingGrace(pdfUpload, targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", isInsideFileDialog: true)
         let dialogMp4Medium = Guard.classifyAction(mp4Upload, targetRole: "AXTextField", targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", appName: "Safari", isInsideFileDialog: true) == .medium
-        let graceLabelOK = Biometric.formattedGrace(3600) == "60м" && Biometric.formattedGrace(14400) == "4ч" && Biometric.formattedGrace(18000) == "5ч" && Biometric.formattedGrace(45) == "45с" && Guard.isNeverApp(bundleID: "", appName: "Keychain Access")
+        let graceLabelOK = Biometric.formattedGrace(3600) == "60м" && Biometric.formattedGrace(14400) == "4ч" && Biometric.formattedGrace(18000) == "5ч" && Biometric.formattedGrace(9000) == "2ч 30м" && Biometric.formattedGrace(45) == "45с" && AgentModel.parseGraceMinutes("4ч") == 240 && AgentModel.parseGraceMinutes("2ч 30м") == 150 && AgentModel.parseGraceMinutes("9ч") == 300 && Guard.isNeverApp(bundleID: "", appName: "Keychain Access")
         out.append(["name": "publishing_grace_and_upload_guard", "ok": gracePubOK && graceDelBlocked && graceTermBlocked && dialogRightBlocked && dialogPdfRisky && dialogPdfNoGrace && dialogMp4Medium && graceLabelOK])
 
         // 10. Default app + 5s access policy
@@ -1388,6 +1449,31 @@ final class AgentModel: ObservableObject {
                     self?.graceCountdownTimer = nil
                 }
             }
+        }
+    }
+
+    func promptCustomPublishingGrace() {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Своё окно Touch ID (макс. 5ч)"
+            alert.informativeText = "Введите длительность от 1 мин до 5 часов (например: 30м, 2ч, 2ч 30м, 4ч)."
+            alert.alertStyle = .informational
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+            field.stringValue = Biometric.formattedGrace(self.customTouchIDGraceSeconds)
+            field.placeholderString = "например: 2ч 30м"
+            alert.accessoryView = field
+            alert.addButton(withTitle: "Подтвердить Touch ID")
+            alert.addButton(withTitle: "Отмена")
+            alert.window.initialFirstResponder = field
+            let resp = alert.runModal()
+            guard resp == .alertFirstButtonReturn else { return }
+            guard let mins = Self.parseGraceMinutes(field.stringValue) else {
+                self.status = "Неверный формат времени (макс. 5ч)"
+                return
+            }
+            self.customTouchIDGraceMinutes = mins
+            self.requestTimedPublishingGrace(seconds: self.customTouchIDGraceSeconds)
         }
     }
 
