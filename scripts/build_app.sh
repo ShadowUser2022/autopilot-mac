@@ -17,9 +17,10 @@ cat > "$APP/Contents/Info.plist" <<'PL'
 <key>CFBundleIdentifier</key><string>local.autopilot-mac</string>
 <key>CFBundleName</key><string>Autopilot</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundleVersion</key><string>0.4.0</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
-<key>NSMicrophoneUsageDescription</key><string>Autopilot listens only while you hold the talk shortcut. Speech is transcribed on this Mac.</string>
+<key>NSMicrophoneUsageDescription</key><string>Autopilot uses the microphone when you press the talk shortcut, and for about 10 seconds after it asks you a question (dialogue window, never in Text only mode). Speech is transcribed on this Mac.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Autopilot can use Apple on-device speech recognition to understand your voice commands. Audio stays on this Mac.</string>
 <key>NSAppleEventsUsageDescription</key><string>Autopilot uses Apple Events to inspect and operate web elements in Safari in the background without moving your physical mouse.</string>
 </dict></plist>

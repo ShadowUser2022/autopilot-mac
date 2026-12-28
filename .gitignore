@@ -18,3 +18,6 @@ docs/settings_mock.html
 docs/ui_options.html
 docs/cursor_vfx.html
 docs/cursor_answer_mock.html
+# Local only: status notes and demo recordings
+STATUS.md
+Autopilot Demo/

@@ -19,6 +19,8 @@ struct SavedTask: Codable { var name: String; var steps: [TaskStep] }
 enum AX {
     static var trusted: Bool { AXIsProcessTrusted() }
     static func askPermission() { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
+    /// Process-wide cap for every AX call, so a hung target app cannot freeze Stop for ~6 s per call.
+    static func limitMessagingTimeout() { _ = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.5) }
 
     static func string(_ el: AXUIElement, _ attr: String) -> String? {
         var v: CFTypeRef?
@@ -45,9 +47,69 @@ enum AX {
     }
     static func label(_ el: AXUIElement) -> String {
         for a in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+            if a == kAXValueAttribute && isSecure(el) { break }
             if let s = string(el, a), !s.trimmingCharacters(in: .whitespaces).isEmpty { return String(s.prefix(80)) }
         }
         return ""
+    }
+    /// True when `label(el)` has no title or description and falls back to the value: on-screen content, not a name.
+    static func labelIsValue(_ el: AXUIElement) -> Bool {
+        [kAXTitleAttribute, kAXDescriptionAttribute].allSatisfy {
+            (string(el, $0) ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+        }
+    }
+    /// Label for the item list the brain sees: never what is typed into a field.
+    static func itemLabel(_ el: AXUIElement, role: String) -> String {
+        guard textInputRoles.contains(role) else { return label(el) }
+        for a in [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute] {
+            if let s = string(el, a), !s.trimmingCharacters(in: .whitespaces).isEmpty { return String(s.prefix(80)) }
+        }
+        return "Text field"
+    }
+
+    static let secureRole = "AXSecureTextField"
+    static let textInputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
+    /// macOS reports password fields as role AXTextField + SUBrole AXSecureTextField.
+    /// A read that timed out counts as secure: nothing is typed into what could be a password field.
+    static func isSecure(_ el: AXUIElement) -> Bool {
+        [kAXSubroleAttribute, kAXRoleAttribute].contains { attr in
+            var v: CFTypeRef?
+            let err = AXUIElementCopyAttributeValue(el, attr as CFString, &v)
+            return readsAsSecure(err, v as? String)
+        }
+    }
+    static func readsAsSecure(_ err: AXError, _ value: String?) -> Bool { err == .cannotComplete || value == secureRole }
+    /// Role as Guard has to see it: `secureRole` for password fields, else the plain AX role.
+    static func guardRole(_ el: AXUIElement) -> String {
+        isSecure(el) ? secureRole : (string(el, kAXRoleAttribute) ?? "")
+    }
+    /// Role of the element that has keyboard focus in the app (front app if `pid` is nil); "" if it reports none,
+    /// `secureRole` if it did not answer in time.
+    static func focusedRole(pid: pid_t?) -> String {
+        guard let pid = pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else { return "" }
+        var v: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute as CFString, &v)
+        if readsAsSecure(err, nil) { return secureRole }
+        guard err == .success, let el = v else { return "" }
+        return guardRole(el as! AXUIElement)
+    }
+    static func focusedIsSecure(pid: pid_t?) -> Bool { focusedRole(pid: pid) == secureRole }
+    /// Topmost element at the point; with `pid`, that app's element there even if another window covers it.
+    static func element(at p: CGPoint, in pid: pid_t? = nil) -> AXUIElement? {
+        var hit: AXUIElement?
+        let root = pid.map { AXUIElementCreateApplication($0) } ?? AXUIElementCreateSystemWide()
+        guard AXUIElementCopyElementAtPosition(root, Float(p.x), Float(p.y), &hit) == .success else { return nil }
+        return hit
+    }
+    /// The element or its nearest parent that has a visible label (text inside a button -> the button).
+    static func nearestLabelled(_ start: AXUIElement) -> AXUIElement {
+        var el = start
+        for _ in 0..<4 {
+            if !label(el).isEmpty { return el }
+            guard let up = element(el, kAXParentAttribute) else { break }
+            el = up
+        }
+        return start
     }
     static func pid(_ el: AXUIElement) -> pid_t { var p: pid_t = 0; AXUIElementGetPid(el, &p); return p }
 }
@@ -88,21 +150,13 @@ final class TaskRunner {
         let m = NSEvent.mouseLocation
         let top = NSScreen.screens.first?.frame.height ?? 0
         let pt = CGPoint(x: m.x, y: top - m.y)
-        var found: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(pt.x), Float(pt.y), &found) == .success,
-              var el = found else { return }
+        guard let el = AX.element(at: pt) else { return }
         let pid = AX.pid(el)
         if pid == getpid() { return }                                   // our own Finish/Stop buttons
         if let s = ScopeLock.shared.current {
             guard pid == s.pid, ScopeLock.shared.validatePoint(pt, scope: s).ok else { return }
         }
-        // climb to the nearest parent that has a visible label (text inside a button -> the button)
-        var chosen = el
-        for _ in 0..<4 {
-            if !AX.label(el).isEmpty { chosen = el; break }
-            guard let up = AX.element(el, kAXParentAttribute) else { break }
-            el = up
-        }
+        let chosen = AX.nearestLabelled(el)
         let app = NSRunningApplication(processIdentifier: pid)
         let win = AX.element(chosen, kAXWindowAttribute).flatMap { AX.string($0, kAXTitleAttribute) } ?? ""
         steps.append(TaskStep(bundleID: app?.bundleIdentifier ?? "", appName: app?.localizedName ?? "?",
@@ -175,12 +229,86 @@ final class TaskRunner {
         }
         agent.pointCursor(target)
         let what = s.title.isEmpty ? "click (by position)" : "click “\(s.title)”"
+        let risk = risk(of: s, element: found?.element, at: target)
+        if risk == .never {
+            agent.voice = .idle
+            Journal.shared.log(heard: "task “\(task.name)”", action: "click", target: "\(what) in \(s.appName)", result: "blocked")
+            return note("Blocked for safety: step \(i + 1), \(what) in \(s.appName).", 6)
+        }
+        // A spoken "yes" still counting down for an earlier dry step must not confirm this one.
+        if real { VoiceController.shared.cancelCountdown() }
         agent.voice = .step(text: "\(i + 1)/\(task.steps.count): \(what) in \(s.appName)", real: real)
         advance = { [weak self] in
             guard let self = self, token == self.runToken, !self.agent.stopped else { return }
-            if real { self.click(found?.element, at: target, app: s.bundleID) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + (real ? 0.8 : 0.2)) { self.runStep(task, i + 1, token: token) }
+            let next = { (delay: Double) in
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.runStep(task, i + 1, token: token) }
+            }
+            guard real else { return next(0.2) }
+            // Judge again: what is at a saved position may have changed while the step waited for you.
+            let risk = self.risk(of: s, element: found?.element, at: target)
+            guard risk != .never else {
+                self.agent.voice = .idle
+                return self.note("Blocked for safety: step \(i + 1), \(what) in \(s.appName).", 6)
+            }
+            let go = {
+                // The mode may have been switched to Dry-run while the step waited.
+                guard self.agent.executionMode != .dryRun else {
+                    self.agent.voice = .idle
+                    return self.note("Dry-run: would \(what) in \(s.appName). Stopped.", 6)
+                }
+                self.click(found?.element, at: target, app: s.bundleID, abortCheck: { token != self.runToken }) { ok in
+                    guard token == self.runToken, !self.agent.stopped else { return }
+                    guard ok else {
+                        self.agent.voice = .idle
+                        return self.note("Step \(i + 1): the target changed or is covered. Stopped.", 6)
+                    }
+                    next(0.8)
+                }
+            }
+            guard risk == .risky else { return go() }
+            let desc = "\(what) in \(s.appName)"
+            self.agent.voice = .agentThinking("Critical step — Touch ID: \(desc)")
+            let rect = found?.frame ?? CGRect(x: target.x - 24, y: target.y - 16, width: 48, height: 32)
+            self.agent.showCallout(targetGlobalRect: rect, text: "Touch ID: \(desc)", seconds: 4.0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                guard token == self.runToken, !self.agent.stopped else { return }
+                Biometric.require(reason: "confirm critical task step: \(desc)") { ok in
+                    guard token == self.runToken, !self.agent.stopped else { return }
+                    self.agent.clearCallout()
+                    guard ok else {
+                        self.agent.voice = .idle
+                        Journal.shared.log(heard: "task “\(task.name)”", action: "click", target: desc, result: "declined")
+                        return self.note("Touch ID not confirmed. Stopped.")
+                    }
+                    go()
+                }
+            }
         }
+    }
+
+    /// Guard's verdict for a recorded click, judged by the recording AND by what is at the target right now.
+    private func risk(of s: TaskStep, element: AXUIElement?, at target: CGPoint) -> Risk {
+        let pid = ScopeLock.shared.current?.pid
+            ?? NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == s.bundleID })?.processIdentifier
+        // Position-only step: ask the target app itself, another window may be on top until it is activated.
+        let live = element ?? pid.flatMap { AX.element(at: target, in: $0) }.map { AX.nearestLabelled($0) }
+        let liveRole = live.map { AX.guardRole($0) } ?? ""
+        let liveLabel = live.map { AX.label($0) } ?? ""
+        let liveIsContent = live.map { !AX.textInputRoles.contains(liveRole) && AX.labelIsValue($0) } ?? false
+        let liveWindow = live.flatMap { AX.element($0, kAXWindowAttribute) }.flatMap { AX.string($0, kAXTitleAttribute) } ?? ""
+        let sheet = AgentLoop.shared.hasOpenSheetDialog(for: pid)
+        let focusedRole = Guard.inputFocusRole(AgentAction(kind: .click), pid: pid, targetLabel: "\(s.title) \(liveLabel)")
+        let verdict = Guard.classifyAction(
+            AgentAction(kind: .click, point: target),
+            targetRole: liveRole == AX.secureRole ? liveRole : s.role,
+            targetLabel: s.title == liveLabel ? s.title : "\(s.title) \(liveLabel)",
+            windowTitle: liveWindow.isEmpty ? s.window : liveWindow,
+            appBundleID: s.bundleID, appName: s.appName,
+            isInsideFileDialog: sheet ?? false,
+            focusedRole: focusedRole,
+            controlNames: [Guard.controlName(s.title, role: s.role),
+                           Guard.controlName(liveLabel, role: liveRole, isContent: liveIsContent)].compactMap { $0 })
+        return sheet == nil && verdict != .never ? .risky : verdict   // app not answering: ask for Touch ID
     }
 
     /// Called by the badge button ("Next" in dry-run, "Click" in real mode).
@@ -220,18 +348,11 @@ final class TaskRunner {
         return best.map { ($0.0, $0.1) }
     }
 
-    func click(_ el: AXUIElement?, at p: CGPoint, app bundleID: String) {
-        guard ScopeLock.shared.validatePoint(p).ok else { return }
-        if let s = ScopeLock.shared.current {
-            NSRunningApplication(processIdentifier: s.pid)?.activate(options: [.activateIgnoringOtherApps])
-        } else {
-            NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })?.activate()
-        }
-        if let el = el, AXUIElementPerformAction(el, kAXPressAction as CFString) == .success { return }
-        let src = CGEventSource(stateID: .hidSystemState)
-        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
-            CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-        }
+    /// Scope-checked click used by replay and the Dock; the shared runner re-verifies the target before posting.
+    func click(_ el: AXUIElement?, at p: CGPoint, app bundleID: String,
+               abortCheck: @escaping () -> Bool = { false }, completion: @escaping (Bool) -> Void = { _ in }) {
+        guard ScopeLock.shared.validatePoint(p).ok else { return completion(false) }
+        ActionRunner.click(el, at: p, app: bundleID, abortCheck: abortCheck, completion: completion)
     }
 
     private func note(_ m: String, _ seconds: Double = 3) {

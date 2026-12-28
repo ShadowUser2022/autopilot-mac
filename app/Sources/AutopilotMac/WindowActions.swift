@@ -35,6 +35,8 @@ enum WindowActions {
             agent.rippleCursor(target)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 guard !agent.stopped else { return }
+                // Dry-run never presses or moves anything: the cursor has shown which window it would be.
+                guard agent.executionMode != .dryRun else { return done("Dry-run: would \(kind.rawValue) \(name). Switch Mode to do it.") }
                 if kind == .close { if let b = closeBtn { AXUIElementPerformAction(b, kAXPressAction as CFString) } }   // apps ask about unsaved work themselves
                 else { perform(kind, win, f) }
                 done("Done: \(kind.rawValue) \(name)")

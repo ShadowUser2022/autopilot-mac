@@ -81,8 +81,8 @@ def main():
             if cursor.send(f"move {x:.0f} {y:.0f}") == "stopped":
                 return print("STOPPED in the app. Press Resume in the menu first.")
             print(f"Second cursor moved to ({x:.0f}, {y:.0f}).")
-        except OSError:
-            print("(cursor app not running; start it with: cd app && swift run)")
+        except OSError as e:
+            print(f"(cursor not moved: {e}; start the app with: cd app && swift run)")
     print(f"WOULD {kind}: {act.get('reason','')}")
     ok = input("Approve? (y/n) ").strip().lower() == "y"
     print("Approved. v0.3 would do it now; v0.2 does NOT click or type." if ok else "Rejected.")

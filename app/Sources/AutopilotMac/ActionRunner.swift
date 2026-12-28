@@ -69,13 +69,15 @@ struct AgentAction {
 /// Full SkyDive mouse & keyboard execution via Accessibility and CGEvent.
 enum ActionRunner {
     static let syntheticTag: Int64 = 0x4150_4D43   // "APMC"
-    private(set) static var lastSyntheticAt: Date = .distantPast
+    private(set) static var lastSyntheticAt: Date = .distantPast   // synthetic mouse events only
 
-    private static func post(_ ev: CGEvent?) {
-        guard let ev = ev, !AgentModel.shared.stopped else { return }
+    /// `release` lets a held mouse button be let go even after Stop. `toPid` skips our own global hotkeys.
+    private static func post(_ ev: CGEvent?, toPid: pid_t? = nil, release: Bool = false) {
+        guard let ev = ev, release || !AgentModel.shared.stopped else { return }
         ev.setIntegerValueField(.eventSourceUserData, value: syntheticTag)
-        lastSyntheticAt = Date()
-        ev.post(tap: .cghidEventTap)
+        // Keys and scrolling move no pointer: stamping them would hide the real mouse from Yield while we type.
+        if ![CGEventType.keyDown, .keyUp, .scrollWheel].contains(ev.type) { lastSyntheticAt = Date() }
+        if let pid = toPid { ev.postToPid(pid) } else { ev.post(tap: .cghidEventTap) }
     }
 
     private static func activateApp(_ bundleID: String) {
@@ -93,14 +95,75 @@ enum ActionRunner {
         }
         guard !bundleID.isEmpty,
               let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) else { return }
-        app.activate()
+        app.activate(options: [.activateIgnoringOtherApps])
+    }
+
+    /// Brings the target app forward and waits for it. `done` gets the PID to act on, or nil = post nothing.
+    /// Dock, menu-bar extras and other agent apps never come to the front: a pointer action may still target them
+    /// (ownership of the point is checked before posting); input with no point to check (`mustBeFront`) may not.
+    private static func bringForward(_ bundleID: String, element: AXUIElement?, mustBeFront: Bool = false,
+                                     abortCheck: @escaping () -> Bool, done: @escaping (pid_t?) -> Void) {
+        var pid = ScopeLock.shared.current?.pid
+            ?? NSWorkspace.shared.runningApplications.first(where: { !bundleID.isEmpty && $0.bundleIdentifier == bundleID })?.processIdentifier
+        if pid == nil && bundleID.isEmpty {
+            pid = element.map { AX.pid($0) } ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        }
+        guard let target = pid else { return done(nil) }
+        let needsFront = mustBeFront || NSRunningApplication(processIdentifier: target)?.activationPolicy == .regular
+        if needsFront { activateApp(bundleID) }
+        func check(_ tries: Int) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard !AgentModel.shared.stopped, !abortCheck() else { return done(nil) }
+                if !needsFront || verifyTargetStillFrontmost(target) { return done(target) }
+                if tries > 0 { check(tries - 1) } else { done(nil) }
+            }
+        }
+        check(10)
+    }
+
+    /// Re-reads where the target is now and checks the app still owns that spot; nil = do not click.
+    private static func verifiedPoint(_ p: CGPoint, element: AXUIElement?, pid: pid_t) -> CGPoint? {
+        var point = p
+        if let el = element {
+            guard let f = AX.frame(el), f.width > 1, f.height > 1 else { return nil }   // gone or hidden
+            if !f.insetBy(dx: -2, dy: -2).contains(p) { point = CGPoint(x: f.midX, y: f.midY) }   // it moved
+        }
+        guard ScopeLock.shared.validatePoint(point).ok, ownsPoint(point, pid: pid, element: element) else { return nil }
+        return point
+    }
+
+    /// Is the thing under the point part of the target app (its windows, menus, popovers, file panels, web content)?
+    private static func ownsPoint(_ p: CGPoint, pid: pid_t, element: AXUIElement?) -> Bool {
+        guard var el = AX.element(at: p), AX.pid(el) != getpid() else {
+            // No AX answer (canvas apps), or our own overlay: the topmost other window there must be the target's.
+            let probe = ScopeTarget(mode: .app, pid: pid, bundleID: "", appName: "target", windowTitle: "", windowID: nil)
+            return ScopeLock.shared.validatePoint(p, scope: probe).ok
+        }
+        let elementPID = element.map { AX.pid($0) }
+        let isSafari = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.Safari"
+        for _ in 0..<25 {
+            let owner = AX.pid(el)
+            if owner == pid || owner == elementPID { return true }
+            let helper = NSRunningApplication(processIdentifier: owner)?.bundleIdentifier ?? ""
+            if helper == "com.apple.appkit.xpc.openAndSavePanelService" || (isSafari && helper.hasPrefix("com.apple.WebKit")) { return true }
+            guard let up = AX.element(el, kAXParentAttribute) else { break }
+            el = up
+        }
+        return false
+    }
+
+    /// Guard judged a Paste control earlier; the clipboard or the focus may have changed since.
+    private static func pasteBlocked(_ el: AXUIElement?, pid: pid_t) -> Bool {
+        guard let el = el, Guard.isPasteCommand(AX.itemLabel(el, role: AX.string(el, kAXRoleAttribute) ?? "")) else { return false }
+        return AX.focusedIsSecure(pid: pid) || !Guard.validateClipboardPaste().ok
     }
 
     static func isElementEnabled(_ el: AXUIElement?) -> Bool {
         guard let el = el else { return true }
         var ref: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &ref) == .success,
-           let flag = ref as? Bool {
+        let result = AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &ref)
+        if result == .cannotComplete { return false }   // hung app: do not act blind
+        if result == .success, let flag = ref as? Bool {
             return flag
         }
         return true
@@ -111,9 +174,11 @@ enum ActionRunner {
         return NSWorkspace.shared.frontmostApplication?.processIdentifier == expected
     }
 
+    /// `onTextPosted` fires once some typed text has really been sent, even if the rest is then interrupted.
     static func execute(_ action: AgentAction,
                         element: AXUIElement?,
                         appBundleID: String,
+                        onTextPosted: (() -> Void)? = nil,
                         abortCheck: @escaping () -> Bool,
                         completion: @escaping (Bool) -> Void) {
         guard !AgentModel.shared.stopped && !abortCheck() else { completion(false); return }
@@ -125,34 +190,32 @@ enum ActionRunner {
         if action.kind == .click || action.kind == .doubleClick || action.kind == .type {
             guard isElementEnabled(element) else { completion(false); return }
         }
+        if action.kind == .type, let el = element, AX.isSecure(el) { completion(false); return }
         if action.kind == .key {
-            let norm = action.text.lowercased().split(whereSeparator: { $0 == "+" || $0 == " " || $0 == "-" }).map(String.init).joined(separator: "+")
-            if (norm == "cmd+v" || norm == "command+v") && !Guard.validateClipboardPaste().ok {
+            guard let combo = KeyCombo(action.text), !combo.isPaste || Guard.validateClipboardPaste().ok else {
                 completion(false); return
             }
         }
         switch action.kind {
         case .click:
-            click(element, at: action.point, app: appBundleID)
-            completion(true)
+            click(element, at: action.point, app: appBundleID, abortCheck: abortCheck, completion: completion)
         case .doubleClick:
-            doubleClick(at: action.point, app: appBundleID)
-            completion(true)
+            doubleClick(at: action.point, element: element, app: appBundleID, abortCheck: abortCheck, completion: completion)
         case .rightClick:
-            rightClick(at: action.point, app: appBundleID)
-            completion(true)
+            rightClick(at: action.point, element: element, app: appBundleID, abortCheck: abortCheck, completion: completion)
         case .hover:
             if let p = action.point { hover(at: p) }
             completion(true)
         case .drag:
             guard let from = action.point, let to = action.toPoint else { completion(false); return }
-            drag(from: from, to: to, app: appBundleID, abortCheck: abortCheck, completion: completion)
+            drag(from: from, to: to, element: element, app: appBundleID, abortCheck: abortCheck, completion: completion)
         case .scroll:
-            scroll(at: action.point, dx: action.dx, dy: action.dy, app: appBundleID, completion: completion)
+            scroll(at: action.point, dx: action.dx, dy: action.dy, app: appBundleID, abortCheck: abortCheck, completion: completion)
         case .type:
-            typeText(action.text, into: element, at: action.point, app: appBundleID, completion: completion)
+            typeText(action.text, into: element, at: action.point, app: appBundleID, onTextPosted: onTextPosted,
+                     abortCheck: abortCheck, completion: completion)
         case .key:
-            completion(pressKey(action.text, app: appBundleID))
+            pressKey(action.text, app: appBundleID, abortCheck: abortCheck, completion: completion)
         case .wait:
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
                 completion(!AgentModel.shared.stopped && !abortCheck())
@@ -162,37 +225,55 @@ enum ActionRunner {
         }
     }
 
-    static func click(_ el: AXUIElement?, at p: CGPoint?, app bundleID: String) {
-        activateApp(bundleID)
-        if let el = el, AXUIElementPerformAction(el, kAXPressAction as CFString) == .success { return }
-        guard let p = p, let src = CGEventSource(stateID: .hidSystemState) else { return }
-        post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
-        post(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left))
-        post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left))
-    }
-
-    static func doubleClick(at p: CGPoint?, app bundleID: String) {
-        activateApp(bundleID)
-        guard let p = p, let src = CGEventSource(stateID: .hidSystemState) else { return }
-        post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
-        for clickState in [Int64(1), Int64(2)] {
-            if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left) {
-                down.setIntegerValueField(.mouseEventClickState, value: clickState)
-                post(down)
+    static func click(_ el: AXUIElement?, at p: CGPoint?, app bundleID: String,
+                      abortCheck: @escaping () -> Bool = { false }, completion: @escaping (Bool) -> Void = { _ in }) {
+        bringForward(bundleID, element: el, abortCheck: abortCheck) { pid in
+            guard let pid = pid, !pasteBlocked(el, pid: pid) else { return completion(false) }
+            if let el = el {
+                // A press that opens a modal can time out after it already happened: never follow it with a posted click.
+                let result = AXUIElementPerformAction(el, kAXPressAction as CFString)
+                if result == .success || result == .cannotComplete { return completion(true) }
             }
-            if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left) {
-                up.setIntegerValueField(.mouseEventClickState, value: clickState)
-                post(up)
-            }
+            guard let p = p, let q = verifiedPoint(p, element: el, pid: pid),
+                  let src = CGEventSource(stateID: .hidSystemState) else { return completion(false) }
+            post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .left))
+            post(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: q, mouseButton: .left))
+            post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: q, mouseButton: .left))
+            completion(true)
         }
     }
 
-    static func rightClick(at p: CGPoint?, app bundleID: String) {
-        activateApp(bundleID)
-        guard let p = p, let src = CGEventSource(stateID: .hidSystemState) else { return }
-        post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .right))
-        post(CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: p, mouseButton: .right))
-        post(CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: p, mouseButton: .right))
+    static func doubleClick(at p: CGPoint?, element: AXUIElement?, app bundleID: String,
+                            abortCheck: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
+        bringForward(bundleID, element: element, abortCheck: abortCheck) { pid in
+            guard let pid = pid, !pasteBlocked(element, pid: pid),
+                  let p = p, let q = verifiedPoint(p, element: element, pid: pid),
+                  let src = CGEventSource(stateID: .hidSystemState) else { return completion(false) }
+            post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .left))
+            for clickState in [Int64(1), Int64(2)] {
+                if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: q, mouseButton: .left) {
+                    down.setIntegerValueField(.mouseEventClickState, value: clickState)
+                    post(down)
+                }
+                if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: q, mouseButton: .left) {
+                    up.setIntegerValueField(.mouseEventClickState, value: clickState)
+                    post(up)
+                }
+            }
+            completion(true)
+        }
+    }
+
+    static func rightClick(at p: CGPoint?, element: AXUIElement?, app bundleID: String,
+                           abortCheck: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
+        bringForward(bundleID, element: element, abortCheck: abortCheck) { pid in
+            guard let pid = pid, let p = p, let q = verifiedPoint(p, element: element, pid: pid),
+                  let src = CGEventSource(stateID: .hidSystemState) else { return completion(false) }
+            post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .right))
+            post(CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: q, mouseButton: .right))
+            post(CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: q, mouseButton: .right))
+            completion(true)
+        }
     }
 
     static func hover(at p: CGPoint) {
@@ -200,9 +281,17 @@ enum ActionRunner {
         post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
     }
 
-    static func drag(from: CGPoint, to: CGPoint, app bundleID: String,
+    static func drag(from: CGPoint, to: CGPoint, element: AXUIElement?, app bundleID: String,
                      abortCheck: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
-        activateApp(bundleID)
+        bringForward(bundleID, element: element, abortCheck: abortCheck) { pid in
+            guard let pid = pid, let a = verifiedPoint(from, element: element, pid: pid),
+                  let b = verifiedPoint(to, element: nil, pid: pid) else { return completion(false) }
+            postDrag(from: a, to: b, abortCheck: abortCheck, completion: completion)
+        }
+    }
+
+    private static func postDrag(from: CGPoint, to: CGPoint,
+                                 abortCheck: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
         guard let src = CGEventSource(stateID: .hidSystemState) else { completion(false); return }
         post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: from, mouseButton: .left))
         post(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: from, mouseButton: .left))
@@ -212,12 +301,12 @@ enum ActionRunner {
             if AgentModel.shared.stopped || abortCheck() {
                 let frac = CGFloat(i) / CGFloat(steps)
                 let cur = CGPoint(x: from.x + (to.x - from.x) * frac, y: from.y + (to.y - from.y) * frac)
-                post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: cur, mouseButton: .left))
+                post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: cur, mouseButton: .left), release: true)
                 completion(false)
                 return
             }
             if i > steps {
-                post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: to, mouseButton: .left))
+                post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: to, mouseButton: .left), release: true)
                 completion(true)
                 return
             }
@@ -230,113 +319,100 @@ enum ActionRunner {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { step(1) }
     }
 
-    static func scroll(at p: CGPoint?, dx: Double, dy: Double, app bundleID: String, completion: @escaping (Bool) -> Void) {
-        activateApp(bundleID)
-        guard let src = CGEventSource(stateID: .hidSystemState) else { completion(false); return }
-        if let p = p {
-            post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
-        }
-        let ticks = 6
-        let stepY = Int32((dy == 0 && dx == 0 ? -360 : dy) / Double(ticks))
-        let stepX = Int32(dx / Double(ticks))
-        func tick(_ i: Int) {
-            if AgentModel.shared.stopped { completion(false); return }
-            if i >= ticks { completion(true); return }
-            if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: stepY, wheel2: stepX, wheel3: 0) {
-                post(ev)
+    static func scroll(at p: CGPoint?, dx: Double, dy: Double, app bundleID: String,
+                       abortCheck: @escaping () -> Bool = { false }, completion: @escaping (Bool) -> Void) {
+        bringForward(bundleID, element: nil, mustBeFront: p == nil, abortCheck: abortCheck) { pid in
+            guard let pid = pid, let src = CGEventSource(stateID: .hidSystemState) else { completion(false); return }
+            if let p = p {
+                guard let q = verifiedPoint(p, element: nil, pid: pid) else { completion(false); return }
+                post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .left))
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { tick(i + 1) }
+            let ticks = 6
+            let stepY = Int32((dy == 0 && dx == 0 ? -360 : dy) / Double(ticks))
+            let stepX = Int32(dx / Double(ticks))
+            func tick(_ i: Int) {
+                if AgentModel.shared.stopped || abortCheck() { completion(false); return }
+                if i >= ticks { completion(true); return }
+                if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: stepY, wheel2: stepX, wheel3: 0) {
+                    post(ev)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { tick(i + 1) }
+            }
+            tick(0)
         }
-        tick(0)
     }
 
-    static func typeText(_ text: String, into el: AXUIElement?, at p: CGPoint?, app bundleID: String, completion: @escaping (Bool) -> Void) {
-        activateApp(bundleID)
-        let expectedPID: pid_t? = ScopeLock.shared.current?.pid
-            ?? (bundleID.isEmpty ? nil : NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })?.processIdentifier)
-        if let el = el {
-            _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    /// Text in pieces of at most 16 UTF-16 units. Characters are kept whole (no split surrogate pairs), and a piece
+    /// ends after Tab or a newline so focus is checked again before anything lands in the next field.
+    private static func chunks(_ text: String) -> [[UniChar]] {
+        var out: [[UniChar]] = [], current: [UniChar] = []
+        for ch in text {
+            let units = Array(String(ch).utf16)
+            if !current.isEmpty && current.count + units.count > 16 { out.append(current); current = [] }
+            current += units
+            if ch == "\t" || ch.isNewline { out.append(current); current = [] }
         }
-        if let p = p {
-            click(el, at: p, app: bundleID)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (p != nil ? 0.09 : 0.03)) {
-            guard !AgentModel.shared.stopped,
-                  verifyTargetStillFrontmost(expectedPID),
+        if !current.isEmpty { out.append(current) }
+        return out
+    }
+
+    /// One chunk per run-loop turn, so Stop, Esc and mouse yield can interrupt. `completion` is called exactly once.
+    static func typeText(_ text: String, into el: AXUIElement?, at p: CGPoint?, app bundleID: String,
+                         onTextPosted: (() -> Void)? = nil,
+                         abortCheck: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
+        bringForward(bundleID, element: el, mustBeFront: true, abortCheck: abortCheck) { pid in
+            guard let pid = pid, el.map({ AX.isSecure($0) }) != true,
                   let src = CGEventSource(stateID: .hidSystemState) else { completion(false); return }
-            let utf16 = Array(text.utf16)
-            var idx = 0
-            while idx < utf16.count {
-                if AgentModel.shared.stopped || !verifyTargetStillFrontmost(expectedPID) { completion(false); return }
-                let end = min(idx + 16, utf16.count)
-                var chunk = Array(utf16[idx..<end])
+            let pieces = chunks(text)
+            func send(_ i: Int) {
+                guard i < pieces.count else { completion(true); return }
+                guard !AgentModel.shared.stopped, !abortCheck(), verifyTargetStillFrontmost(pid),
+                      !AX.focusedIsSecure(pid: pid) else { completion(false); return }
+                var chunk = pieces[i]
                 if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
                    let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
                     down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
                     up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
                     post(down)
                     post(up)
+                    onTextPosted?()
                 }
-                idx = end
-                Thread.sleep(forTimeInterval: 0.008)
+                // Give focus time to move after Tab / newline before the next check.
+                let movesFocus = chunk.last.map { $0 == 9 || $0 == 10 || $0 == 13 } ?? false
+                DispatchQueue.main.asyncAfter(deadline: .now() + (movesFocus ? 0.08 : 0.008)) { send(i + 1) }
             }
-            completion(true)
+            let start = { (delay: Double) in DispatchQueue.main.asyncAfter(deadline: .now() + delay) { send(0) } }
+            if let el = el {
+                _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            }
+            guard let p = p else { start(0.03); return }
+            click(el, at: p, app: bundleID, abortCheck: abortCheck) { ok in
+                guard ok else { completion(false); return }
+                start(0.09)
+            }
         }
     }
 
-    @discardableResult
-    static func pressKey(_ combo: String, app bundleID: String) -> Bool {
-        activateApp(bundleID)
-        let expectedPID: pid_t? = ScopeLock.shared.current?.pid
-            ?? (bundleID.isEmpty ? nil : NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })?.processIdentifier)
-        if expectedPID != nil && !verifyTargetStillFrontmost(expectedPID) {
-            Thread.sleep(forTimeInterval: 0.03)
-        }
-        guard verifyTargetStillFrontmost(expectedPID) else { return false }
-        let parts = combo.lowercased().split(whereSeparator: { $0 == "+" || $0 == " " || $0 == "-" }).map(String.init)
-        var flags: CGEventFlags = []
-        var keyToken = ""
-        for p in parts {
-            switch p {
-            case "cmd", "command": flags.insert(.maskCommand)
-            case "shift": flags.insert(.maskShift)
-            case "alt", "opt", "option": flags.insert(.maskAlternate)
-            case "ctrl", "control": flags.insert(.maskControl)
-            default: keyToken = p
-            }
-        }
-        guard let code = keyCode(for: keyToken), let src = CGEventSource(stateID: .hidSystemState) else { return false }
-        if let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
-           let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
+    static func pressKey(_ text: String, app bundleID: String,
+                         abortCheck: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
+        guard let combo = KeyCombo(text), let code = combo.code else { completion(false); return }
+        bringForward(bundleID, element: nil, mustBeFront: true, abortCheck: abortCheck) { pid in
+            guard let pid = pid, !(combo.entersText && AX.focusedIsSecure(pid: pid)),
+                  let src = CGEventSource(stateID: .hidSystemState),
+                  let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else { completion(false); return }
+            var flags: CGEventFlags = []
+            if combo.cmd { flags.insert(.maskCommand) }
+            if combo.shift { flags.insert(.maskShift) }
+            if combo.alt { flags.insert(.maskAlternate) }
+            if combo.ctrl { flags.insert(.maskControl) }
             down.flags = flags
             up.flags = flags
-            post(down)
-            post(up)
-            return true
+            // Plain Return / Esc are also our own confirm / cancel hotkeys: send them straight to the app.
+            let direct: pid_t? = !combo.hasModifiers && (combo.key == "return" || combo.key == "esc") ? pid : nil
+            post(down, toPid: direct)
+            post(up, toPid: direct)
+            completion(true)
         }
-        return false
-    }
-
-    private static func keyCode(for token: String) -> CGKeyCode? {
-        let map: [String: Int] = [
-            "return": kVK_Return, "enter": kVK_Return, "esc": kVK_Escape, "escape": kVK_Escape,
-            "tab": kVK_Tab, "space": kVK_Space, "delete": kVK_Delete, "backspace": kVK_Delete,
-            "forwarddelete": kVK_ForwardDelete, "left": kVK_LeftArrow, "right": kVK_RightArrow,
-            "up": kVK_UpArrow, "down": kVK_DownArrow, "home": kVK_Home, "end": kVK_End,
-            "pageup": kVK_PageUp, "pagedown": kVK_PageDown,
-            "f1": kVK_F1, "f2": kVK_F2, "f3": kVK_F3, "f4": kVK_F4, "f5": kVK_F5, "f6": kVK_F6,
-            "f7": kVK_F7, "f8": kVK_F8, "f9": kVK_F9, "f10": kVK_F10, "f11": kVK_F11, "f12": kVK_F12,
-            "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D, "e": kVK_ANSI_E,
-            "f": kVK_ANSI_F, "g": kVK_ANSI_G, "h": kVK_ANSI_H, "i": kVK_ANSI_I, "j": kVK_ANSI_J,
-            "k": kVK_ANSI_K, "l": kVK_ANSI_L, "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O,
-            "p": kVK_ANSI_P, "q": kVK_ANSI_Q, "r": kVK_ANSI_R, "s": kVK_ANSI_S, "t": kVK_ANSI_T,
-            "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X, "y": kVK_ANSI_Y,
-            "z": kVK_ANSI_Z, "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3,
-            "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8,
-            "9": kVK_ANSI_9, "-": kVK_ANSI_Minus, "=": kVK_ANSI_Equal, "[": kVK_ANSI_LeftBracket,
-            "]": kVK_ANSI_RightBracket, "/": kVK_ANSI_Slash, ".": kVK_ANSI_Period,
-            ",": kVK_ANSI_Comma, ";": kVK_ANSI_Semicolon, "'": kVK_ANSI_Quote, "`": kVK_ANSI_Grave
-        ]
-        return map[token].map { CGKeyCode($0) }
     }
 }

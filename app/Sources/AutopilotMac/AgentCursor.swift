@@ -62,6 +62,11 @@ final class AgentCursor {
         gradient.borderWidth = 1
         gradient.borderColor = NSColor.white.withAlphaComponent(0.85).cgColor
         body.addSublayer(gradient)
+    }
+
+    /// The glow animates only while the cursor is visible: an endless animation keeps the overlay compositing.
+    private func startBreathing() {
+        guard container.animation(forKey: "breathe") == nil else { return }
         let breathe = CABasicAnimation(keyPath: "shadowRadius")
         breathe.fromValue = Theme.glowRadius * 0.7; breathe.toValue = Theme.glowRadius * 1.6
         breathe.duration = 1.4; breathe.autoreverses = true; breathe.repeatCount = .infinity
@@ -181,12 +186,17 @@ final class AgentCursor {
     func show() {
         guard !isVisible else { return }
         isVisible = true
+        startBreathing()
         fade(to: 1)
     }
 
     func hide() {
         isVisible = false
         fade(to: 0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self = self, !self.isVisible else { return }
+            self.container.removeAnimation(forKey: "breathe")
+        }
     }
 
     private func fade(to value: Float) {

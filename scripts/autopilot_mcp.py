@@ -14,6 +14,9 @@ CLI usage:
   python3 scripts/autopilot_mcp.py goal "open the View menu"
   python3 scripts/autopilot_mcp.py stop
 
+Every request carries the token Autopilot writes (mode 0600) at each launch to
+~/Library/Application Support/autopilot-mac/control.token. Resume is only in the app menu.
+
 MCP server usage:
   python3 scripts/autopilot_mcp.py --mcp
 """
@@ -24,12 +27,52 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 HOST = "127.0.0.1"
 PORT = 8765
+SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "autopilot-mac"
+TOKEN_FILE = SUPPORT_DIR / "control.token"
+SOM_DIR = SUPPORT_DIR / "som"
+JPEG_SUFFIXES = (".jpg", ".jpeg")
+RESUME_REFUSAL = "Resume is only available in the Autopilot menu bar."
+MAX_LINE_BYTES = 1 << 20  # ControlServer refuses a longer request line
+
+
+def _read_token() -> str:
+    try:
+        return TOKEN_FILE.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _resolve_som_out(out: str) -> Path:
+    """An MCP caller is not the user: only a JPEG inside the output folder or a temp folder."""
+    p = Path(out).expanduser()
+    if not p.is_absolute():
+        p = SOM_DIR / p
+    p = Path(os.path.realpath(p))  # a symlink is judged by where it points
+    if p.suffix.lower() not in JPEG_SUFFIXES:
+        raise ValueError("'out' must end in .jpg or .jpeg")
+    roots = [Path(os.path.realpath(r)) for r in (SOM_DIR, tempfile.gettempdir(), "/tmp")]
+    if not any(r in p.parents for r in roots):
+        raise ValueError(f"'out' must be inside {SOM_DIR} or a temporary folder")
+    return p
+
+
+def _replace_file(path: Path, data: bytes) -> None:
+    """Writes a new file and renames it over the target, never through an existing link."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(data)
+    try:
+        os.replace(f.name, path)
+    except OSError:
+        os.unlink(f.name)
+        raise
 
 
 def _find_autopilot_app() -> Optional[Path]:
@@ -72,10 +115,12 @@ def ensure_autopilot_running() -> bool:
 
 
 def _send_once(payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
-    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    line = (json.dumps({**payload, "token": _read_token()}, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(line) - 1 > MAX_LINE_BYTES:
+        return {"ok": False, "error": "Request too large (over 1 MiB). Nothing was sent: split the text."}
     with socket.create_connection((HOST, PORT), timeout=timeout) as sock:
         sock.settimeout(timeout)
-        sock.sendall(line.encode("utf-8"))
+        sock.sendall(line)
         buf = b""
         while not buf.endswith(b"\n"):
             chunk = sock.recv(65536)
@@ -88,13 +133,24 @@ def _send_once(payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
     return json.loads(raw)
 
 
+def _send(payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+    res = _send_once(payload, timeout)
+    if res.get("error") == "Unauthorized":
+        # Nothing ran. Autopilot may have only just started and not yet written its token.
+        time.sleep(0.5)
+        res = _send_once(payload, timeout)
+    if res.get("error") == "Unauthorized":
+        res["error"] = f"Unauthorized: the token in {TOKEN_FILE} was not accepted. Restart Autopilot."
+    return res
+
+
 def send_cmd(payload: Dict[str, Any], timeout: float = 25.0) -> Dict[str, Any]:
     try:
-        return _send_once(payload, timeout)
+        return _send(payload, timeout)
     except ConnectionRefusedError:
         if payload.get("cmd") != "stop" and ensure_autopilot_running():
             try:
-                return _send_once(payload, timeout)
+                return _send(payload, timeout)
             except Exception as exc:
                 return {"ok": False, "error": f"Bridge error after auto-launch: {exc}"}
         return {
@@ -130,7 +186,7 @@ MCP_TOOLS = [
             "properties": {
                 "app": {"type": "string", "description": "Optional target app name"},
                 "overlay": {"type": "boolean", "description": "Flash live boxes on screen (default true)"},
-                "out": {"type": "string", "description": "Optional path to save annotated JPEG"},
+                "out": {"type": "string", "description": "Optional .jpg path to save the annotated image; only inside ~/Library/Application Support/autopilot-mac/som (relative names go there) or a temp folder"},
             },
             "additionalProperties": False,
         },
@@ -165,6 +221,7 @@ MCP_TOOLS = [
                     "enum": ["click", "double_click", "right_click", "hover", "drag", "scroll", "type", "key"],
                 },
                 "pick": {"type": "integer", "description": "1-based element ID from autopilot_observe"},
+                "expect_label": {"type": "string", "description": "Label observe showed for 'pick'; the action is refused if it changed"},
                 "x": {"type": "number", "description": "Global Quartz X coordinate (if pick is omitted)"},
                 "y": {"type": "number", "description": "Global Quartz Y coordinate (if pick is omitted)"},
                 "to_x": {"type": "number", "description": "Drag destination X"},
@@ -198,7 +255,7 @@ MCP_TOOLS = [
     },
     {
         "name": "autopilot_scope",
-        "description": "Inspect, lock, or unlock Autopilot's window/app scope boundary (including macOS native SCContentSharingPicker purple window-sharing indicator).",
+        "description": "Inspect, lock, or unlock Autopilot's window/app scope boundary (including macOS native SCContentSharingPicker purple window-sharing indicator). lock_front, lock_app and unlock ask the user for Touch ID.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -224,14 +281,19 @@ def handle_mcp_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         payload = {"cmd": "som", "overlay": bool(args.get("overlay", True))}
         if args.get("app"):
             payload["app"] = args["app"]
+        try:
+            out_path = _resolve_som_out(str(args["out"])) if args.get("out") else None
+        except (ValueError, RuntimeError, OSError) as exc:  # RuntimeError: "~no_such_user"
+            return {"ok": False, "error": f"Bad 'out': {exc}"}
         res = send_cmd(payload, timeout=20.0)
         b64 = res.pop("jpegBase64", "")
-        out_path = args.get("out")
         if b64 and out_path:
             raw = base64.b64decode(b64)
-            with open(out_path, "wb") as f:
-                f.write(raw)
-            res["savedTo"] = out_path
+            try:
+                _replace_file(out_path, raw)
+            except OSError as exc:
+                return {"ok": False, "error": f"Could not save 'out': {exc}"}
+            res["savedTo"] = str(out_path)
             res["jpegBytes"] = len(raw)
         elif b64:
             res["jpegBytes"] = len(base64.b64decode(b64))
@@ -253,8 +315,56 @@ def handle_mcp_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     if name == "autopilot_scope":
         payload = dict(args)
         payload["cmd"] = "scope"
-        return send_cmd(payload)
+        return send_cmd(payload, timeout=60.0)
     return {"ok": False, "error": f"Unknown tool: {name}"}
+
+
+def _write_rpc(message: Dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(message) + "\n")  # ASCII escapes: no input can make this fail to encode
+    sys.stdout.flush()
+
+
+def _rpc_error(req_id: Any, code: int, message: str) -> None:
+    _write_rpc({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+
+def _handle_request(req: Any) -> None:
+    if not isinstance(req, dict):
+        return _rpc_error(None, -32600, "Invalid request: expected an object")
+
+    req_id = req.get("id")
+    method = req.get("method", "")
+    params = req.get("params") or {}
+
+    if req_id is None:
+        return
+    if not isinstance(params, dict):
+        return _rpc_error(req_id, -32602, "Invalid params: expected an object")
+
+    if method == "initialize":
+        result = {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "autopilot-skydive", "version": "0.4.0"},
+        }
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": MCP_TOOLS}
+    elif method == "tools/call":
+        tool_name = params.get("name", "")
+        tool_args = params.get("arguments") or {}
+        if not isinstance(tool_args, dict):
+            return _rpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object")
+        res = handle_mcp_tool(tool_name, tool_args)
+        result = {
+            "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+            "isError": not bool(res.get("ok", False)),
+        }
+    else:
+        return _rpc_error(req_id, -32601, f"Method not found: {method}")
+
+    _write_rpc({"jsonrpc": "2.0", "id": req_id, "result": result})
 
 
 def run_mcp_server() -> None:
@@ -264,43 +374,13 @@ def run_mcp_server() -> None:
             continue
         try:
             req = json.loads(raw_line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
-
-        req_id = req.get("id")
-        method = req.get("method", "")
-        params = req.get("params") or {}
-
-        if req_id is None:
-            continue
-
-        if method == "initialize":
-            result = {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "autopilot-skydive", "version": "0.4.0"},
-            }
-        elif method == "ping":
-            result = {}
-        elif method == "tools/list":
-            result = {"tools": MCP_TOOLS}
-        elif method == "tools/call":
-            tool_name = params.get("name", "")
-            tool_args = params.get("arguments") or {}
-            res = handle_mcp_tool(tool_name, tool_args)
-            result = {
-                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
-                "isError": not bool(res.get("ok", False)),
-            }
-        else:
-            err = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
-            sys.stdout.write(json.dumps(err) + "\n")
-            sys.stdout.flush()
-            continue
-
-        resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
-        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        try:
+            _handle_request(req)
+        except Exception as exc:  # one bad request must not end the server
+            req_id = req.get("id") if isinstance(req, dict) else None
+            _rpc_error(req_id, -32603, f"Internal error: {type(exc).__name__}: {exc}")
 
 
 def main() -> int:
@@ -330,6 +410,9 @@ def main() -> int:
                 i += 1
             else:
                 i += 1
+        if out_path and not out_path.lower().endswith(JPEG_SUFFIXES):
+            print(json.dumps({"ok": False, "error": "--out must end in .jpg or .jpeg"}))
+            return 1
         payload: Dict[str, Any] = {"cmd": "som", "overlay": overlay}
         if app_name:
             payload["app"] = app_name
@@ -348,7 +431,10 @@ def main() -> int:
         if len(args) > 1:
             payload["app"] = " ".join(args[1:]).strip()
         res = send_cmd(payload)
-    elif cmd in ("status", "ping", "stop", "resume", "selftest"):
+    elif cmd == "resume":
+        print(json.dumps({"ok": False, "error": RESUME_REFUSAL}))
+        return 1
+    elif cmd in ("status", "ping", "stop", "selftest"):
         res = send_cmd({"cmd": "ping" if cmd == "status" else cmd})
     elif cmd == "scope":
         if len(args) < 2:
@@ -356,18 +442,18 @@ def main() -> int:
         elif args[1].startswith("{"):
             payload = json.loads(args[1])
             payload["cmd"] = "scope"
-            res = send_cmd(payload)
+            res = send_cmd(payload, timeout=60.0)
         else:
             payload = {"cmd": "scope", "action": args[1]}
             if len(args) > 2:
                 payload["app"] = " ".join(args[2:]).strip()
-            res = send_cmd(payload)
+            res = send_cmd(payload, timeout=60.0)
     elif cmd in ("goal", "steer"):
         text = " ".join(args[1:]).strip()
         if not text:
             print(json.dumps({"ok": False, "error": "Missing text"}))
             return 1
-        res = send_cmd({"cmd": cmd, "text": text})
+        res = send_cmd({"cmd": cmd, "text": text}, timeout=60.0)
     elif cmd in ("act", "annotate", "run_task"):
         if len(args) < 2:
             print(json.dumps({"ok": False, "error": f"Pass JSON object after '{cmd}'"}))

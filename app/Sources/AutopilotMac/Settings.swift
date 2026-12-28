@@ -81,10 +81,20 @@ final class SettingsModel: ObservableObject {
         didSet { SharedConfig.set("claude_model", claudeModel) }
     }
     @Published var customSpec: String = Brain.customSpecString {
-        didSet { SharedConfig.set("custom_brain_spec", customSpec) }
+        didSet { SharedConfig.set("custom_brain_spec", customSpec); refreshKeychainState() }
     }
     @Published var apiKeyInput = ""
-    @Published var hasKeychainKey: Bool = KeychainStore.hasSecret()
+    // Keychain state of the server or command on the line above
+    @Published var hasKeychainKey = false
+    @Published var hasUnlinkedKey = false      // saved by an earlier version, not tied to a server yet
+    @Published var cliAllowed = false
+    init() { refreshKeychainState() }
+    func refreshKeychainState() {
+        let spec = CustomBrainSpec.parse(customSpec)
+        hasKeychainKey = KeychainStore.hasSecret(account: spec.keyAccount)
+        hasUnlinkedKey = KeychainStore.hasSecret()
+        if case .cli(let cmd) = spec.kind { cliAllowed = KeychainStore.isAllowedCLI(cmd) } else { cliAllowed = false }
+    }
     @Published var brainTestStatus = ""
     @Published var testingBrain = false
     // Whisper (voice)
@@ -178,7 +188,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .commands: return "What Autopilot can do right now, and phrases it missed."
         case .words: return "Learned only from what you confirm. Text only, stored on this Mac."
         case .history: return "What you said and what Autopilot did. Locked with Touch ID."
-        case .models: return "Local models run through Ollama. Nothing leaves this Mac."
+        case .models: return ""      // depends on the selected brain: SettingsView.modelsLead
         case .tasks: return "Record clicks once, repeat them by voice."
         }
     }
@@ -240,7 +250,7 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(tab.rawValue).font(.system(size: 20, weight: .semibold))
-                    Text(tab.lead).font(.system(size: 12.5)).foregroundStyle(.secondary).padding(.bottom, 14)
+                    Text(tab == .models ? modelsLead : tab.lead).font(.system(size: 12.5)).foregroundStyle(.secondary).padding(.bottom, 14)
                     content
                 }
                 .padding(.horizontal, 26).padding(.vertical, 22)
@@ -250,6 +260,12 @@ struct SettingsView: View {
         }
         .frame(width: 760, height: 560)
         .task { await s.refresh() }
+    }
+
+    private var modelsLead: String {
+        if Brain.isLocalOnly { return "Local models run on this Mac. Nothing leaves this Mac." }
+        let name = agent.brain == "agy" ? "Antigravity" : (agent.brain == "claude" ? "Claude" : CustomBrainSpec.parse(s.customSpec).shortName)
+        return "Cloud brain (\(name)): your commands, saved task names and the names of buttons, links and other controls are sent to it. Screenshots and screen text only if you switch screenshots on."
     }
 
     // MARK: sidebar
@@ -485,24 +501,60 @@ struct SettingsView: View {
                         Button("Custom CLI") { s.customSpec = "cli: codex exec --skip-git-repo-check"; Brain.activate("custom") }.controlSize(.small)
                     }
                 }
-                if parsedCustom.needsAPIKey {
-                    SettingRow(symbol: "key", title: "API key (macOS Keychain)",
-                               subtitle: s.hasKeychainKey ? "Stored securely in Keychain (never in settings.json)" : "Required for this remote API",
+                if case .cli(let command) = parsedCustom.kind, !command.isEmpty, !s.cliAllowed {
+                    SettingRow(symbol: "exclamationmark.shield", title: "Allow this command?",
+                               subtitle: "Autopilot will run it on your Mac", divider: false) {
+                        Button("Allow") {
+                            KeychainStore.allowCLI(command)
+                            s.refreshKeychainState()
+                        }
+                    }
+                    // shown in full: a shortened line could hide what it really runs
+                    Text(command).font(.system(size: 11.5, design: .monospaced)).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14).padding(.bottom, 10)
+                    Divider().opacity(0.5)
+                }
+                if parsedCustom.isInsecureRemote {
+                    SettingRow(symbol: "lock.open", title: "Plain http is blocked",
+                               subtitle: "Only 127.0.0.1 / localhost may use http. Use https:// for this server.") { EmptyView() }
+                }
+                if case .openAICompat(let url, _, _, _) = parsedCustom.kind, parsedCustom.needsAPIKey, !parsedCustom.isInsecureRemote {
+                    let server = url.host ?? "this server"
+                    if s.hasUnlinkedKey && !s.hasKeychainKey {
+                        SettingRow(symbol: "key.radiowaves.forward", title: "Key saved by an earlier version",
+                                   subtitle: "Use it for \(server)? Only if this is the server the key belongs to.") {
+                            HStack(spacing: 6) {
+                                Button("Use saved key") {
+                                    s.brainTestStatus = KeychainStore.adoptLegacyKey(for: parsedCustom.keyAccount) ? "API key linked to \(server)" : "Could not link the key"
+                                    s.refreshKeychainState()
+                                }
+                                Button("Delete") {
+                                    KeychainStore.delete()
+                                    s.refreshKeychainState()
+                                    s.brainTestStatus = "Old API key removed from Keychain"
+                                }
+                            }
+                        }
+                    }
+                    SettingRow(symbol: "key", title: "API key for \(server)",
+                               subtitle: s.hasKeychainKey ? "Stored in macOS Keychain, sent to this server only" : "Required for this remote API",
                                divider: !parsedCustom.isLocalOnly) {
                         HStack(spacing: 6) {
                             SecureField(s.hasKeychainKey ? "Saved (paste to replace)" : "Paste API key", text: $s.apiKeyInput)
                                 .textFieldStyle(.roundedBorder).frame(width: 170)
                             Button("Save") {
-                                if KeychainStore.save(secret: s.apiKeyInput) {
+                                if KeychainStore.save(account: parsedCustom.keyAccount, secret: s.apiKeyInput) {
                                     s.apiKeyInput = ""
-                                    s.hasKeychainKey = true
+                                    s.refreshKeychainState()
                                     s.brainTestStatus = "API key saved to Keychain"
                                 }
                             }.disabled(s.apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             if s.hasKeychainKey {
                                 Button("Clear") {
-                                    KeychainStore.delete()
-                                    s.hasKeychainKey = false
+                                    KeychainStore.delete(account: parsedCustom.keyAccount)
+                                    s.refreshKeychainState()
                                     s.brainTestStatus = "API key removed from Keychain"
                                 }
                             }
@@ -511,9 +563,10 @@ struct SettingsView: View {
                 }
                 if !parsedCustom.isLocalOnly {
                     SettingRow(symbol: "photo", title: "Send screenshots to Custom brain",
-                               subtitle: agent.customScreenshots ? "ON: screen questions and SoM send a screenshot to this provider" : "Off: screen questions use local Ollama",
+                               subtitle: agent.customScreenshotsAllowed ? "ON: screen questions and SoM send a screenshot to this provider" : "Off: screen questions use local Ollama",
                                divider: false) {
-                        Toggle("", isOn: $agent.customScreenshots).labelsHidden().toggleStyle(.switch)
+                        Toggle("", isOn: Binding(get: { agent.customScreenshotsAllowed }, set: { agent.customScreenshots = $0 }))
+                            .labelsHidden().toggleStyle(.switch)
                     }
                 }
             }

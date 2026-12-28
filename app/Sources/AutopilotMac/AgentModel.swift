@@ -40,7 +40,12 @@ final class AgentModel: ObservableObject {
     }
     @Published var status = "Idle"
     @Published var stopped = false
-    @Published var voice: VoiceState = .idle
+    @Published var voice: VoiceState = .idle {
+        didSet {
+            let next = AgentLoop.settled(voice, pendingPlate: AgentLoop.shared.pendingPlate)
+            if next != voice { voice = next }
+        }
+    }
     @Published var planGoal: String?          // non-nil while a multi-step plan waits in the centre window
     @Published var showModelTag = UserDefaults.standard.object(forKey: "showModelTag") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showModelTag, forKey: "showModelTag") }
@@ -68,7 +73,10 @@ final class AgentModel: ObservableObject {
     @Published var agyKey: HotKeySpec = AgentModel.loadKey("agyCLIKey") ?? .defaultAgyCLI { didSet { AgentModel.saveKey("agyCLIKey", agyKey); rebind() } }
     /// 0 = voice + text, 1 = voice only, 2 = text only
     @Published var inputMode = UserDefaults.standard.integer(forKey: "inputMode") {
-        didSet { UserDefaults.standard.set(inputMode, forKey: "inputMode"); rebind() }
+        didSet {
+            UserDefaults.standard.set(inputMode, forKey: "inputMode"); rebind()
+            if inputMode == 2 { VoiceController.shared.endDialogue() }   // Text only: the microphone goes off now
+        }
     }
     /// Which brain does "do it for me": claude | agy | custom (kept in settings.json so the Python side can read it too)
     @Published var brain: String = Brain.current {
@@ -89,48 +97,35 @@ final class AgentModel: ObservableObject {
     }
     /// OFF by default for remote Custom API/CLI. Local Custom (Ollama / 127.0.0.1) stays on Mac and is always allowed.
     @Published var customScreenshots = UserDefaults.standard.bool(forKey: "customScreenshots") {
-        didSet { UserDefaults.standard.set(customScreenshots, forKey: "customScreenshots") }
+        didSet {
+            UserDefaults.standard.set(customScreenshots, forKey: "customScreenshots")
+            UserDefaults.standard.set(customScreenshots ? Brain.customSpec.endpointID : nil, forKey: "customScreenshotsFor")
+        }
+    }
+    /// Screenshot consent counts only for the server or command it was given for.
+    var customScreenshotsAllowed: Bool {
+        customScreenshots && UserDefaults.standard.string(forKey: "customScreenshotsFor") == Brain.customSpec.endpointID
     }
     var screenToCloud: Bool {
         switch Brain.current {
         case "claude": return cloudScreenshots
         case "agy": return agyScreenshots
-        default: return Brain.customSpec.isLocalOnly ? true : customScreenshots
+        default: return Brain.customSpec.isLocalOnly ? true : customScreenshotsAllowed
         }
     }
     @Published var pauseIndex = UserDefaults.standard.object(forKey: "pauseIndex") as? Int ?? 1 {
         didSet { UserDefaults.standard.set(pauseIndex, forKey: "pauseIndex") }
     }
     @Published var taskNames: [String] = TaskRunner.list()
-    @Published var allowRealClicks = UserDefaults.standard.bool(forKey: "allowRealClicks") {   // synced with executionMode
-        didSet {
-            UserDefaults.standard.set(allowRealClicks, forKey: "allowRealClicks")
-            if !syncingMode {
-                syncingMode = true
-                if !allowRealClicks { executionMode = .dryRun }
-                else if executionMode == .dryRun { executionMode = .stepByStep }
-                syncingMode = false
-            }
-        }
-    }
-    @Published var executionMode: ExecutionMode = {
-        if let raw = UserDefaults.standard.string(forKey: "executionMode"), let m = ExecutionMode(rawValue: raw) { return m }
-        return UserDefaults.standard.bool(forKey: "allowRealClicks") ? .stepByStep : .dryRun
-    }() {
+    var allowRealClicks: Bool { executionMode != .dryRun }
+    /// Changed only by requestExecutionMode: a loosened mode survives a restart only if confirmed there.
+    @Published private(set) var executionMode: ExecutionMode = SafetyStore.savedMode() {
         didSet {
             UserDefaults.standard.set(executionMode.rawValue, forKey: "executionMode")
             SharedConfig.set("execution_mode", executionMode.rawValue)
-            if !syncingMode {
-                syncingMode = true
-                allowRealClicks = (executionMode != .dryRun)
-                syncingMode = false
-            }
         }
     }
-    @Published var strictTouchID: Bool = {
-        if UserDefaults.standard.object(forKey: "strictTouchID") == nil { return true }
-        return UserDefaults.standard.bool(forKey: "strictTouchID")
-    }() {
+    @Published private(set) var strictTouchID: Bool = SafetyStore.savedStrict() {
         didSet {
             UserDefaults.standard.set(strictTouchID, forKey: "strictTouchID")
             SharedConfig.set("strict_touch_id", strictTouchID ? "true" : "false")
@@ -200,34 +195,30 @@ final class AgentModel: ObservableObject {
         guard mins > 0 else { return nil }
         return min(mins, maxCustomTouchIDGraceMinutes)
     }
-    @Published var defaultSafariOnly: Bool = {
-        if UserDefaults.standard.object(forKey: "defaultSafariOnly") == nil { return true }
-        return UserDefaults.standard.bool(forKey: "defaultSafariOnly")
-    }() {
+    // The access gate, like the mode: a loosened value counts only when confirmed with Touch ID (SafetyStore).
+    @Published private(set) var defaultSafariOnly: Bool = SafetyStore.savedSafariOnly() {
         didSet { UserDefaults.standard.set(defaultSafariOnly, forKey: "defaultSafariOnly") }
     }
-    @Published var defaultAllowedApp: String = {
-        let saved = UserDefaults.standard.string(forKey: "defaultAllowedApp")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return saved.isEmpty ? "Safari" : saved
-    }() {
+    @Published private(set) var defaultAllowedApp: String = SafetyStore.savedDefaultApp() {
         didSet { UserDefaults.standard.set(defaultAllowedApp, forKey: "defaultAllowedApp") }
     }
     @Published var accessPrompt: AppAccessPrompt? = nil
     private var accessPromptTimer: Timer?
     private var accessPromptCompletions: [(Bool, String?) -> Void] = []
     private var graceCountdownTimer: Timer?
-    private var syncingMode = false
 
     /// Changes execution mode: switching to a safer mode is instant; loosening restrictions requires Touch ID.
     func requestExecutionMode(_ target: ExecutionMode) {
         guard target != executionMode else { return }
         if target.safetyRank >= executionMode.safetyRank {
+            SafetyStore.confirm(mode: target)
             executionMode = target
             return
         }
         Biometric.require(reason: "switch execution mode to \(target.title)") { [weak self] ok in
             guard let self = self else { return }
             if ok {
+                SafetyStore.confirm(mode: target)
                 self.executionMode = target
                 self.status = "Mode: \(target.title)"
             } else {
@@ -240,12 +231,14 @@ final class AgentModel: ObservableObject {
     func requestStrictTouchID(_ enabled: Bool) {
         guard enabled != strictTouchID else { return }
         if enabled {
+            SafetyStore.confirm(strict: true)
             strictTouchID = true
             return
         }
         Biometric.require(reason: "allow Mac password fallback instead of strict Touch ID", allowPasswordFallback: false) { [weak self] ok in
             guard let self = self else { return }
             if ok {
+                SafetyStore.confirm(strict: false)
                 self.strictTouchID = false
             } else {
                 self.status = "Touch ID required to weaken biometric security"
@@ -256,12 +249,14 @@ final class AgentModel: ObservableObject {
     func requestDefaultSafariOnly(_ enabled: Bool) {
         guard enabled != defaultSafariOnly else { return }
         if enabled {
+            SafetyStore.confirm(safariOnly: true)
             defaultSafariOnly = true
             return
         }
         Biometric.require(reason: "disable default app access popup gate") { [weak self] ok in
             guard let self = self else { return }
             if ok {
+                SafetyStore.confirm(safariOnly: false)
                 self.defaultSafariOnly = false
                 self.status = "Default app access gate disabled"
             } else {
@@ -278,6 +273,7 @@ final class AgentModel: ObservableObject {
         Biometric.require(reason: "set \(clean) as default allowed app") { [weak self] ok in
             guard let self = self else { return }
             if ok {
+                SafetyStore.confirm(defaultApp: clean)
                 self.defaultAllowedApp = clean
                 self.status = "Default app: \(clean)"
             } else {
@@ -525,6 +521,7 @@ final class AgentModel: ObservableObject {
                     _ = ScopeLock.shared.lockToPID(app.processIdentifier, preferWindow: false)
                     let finalName = app.localizedName ?? targetName
                     if setAsDefault {
+                        SafetyStore.confirm(defaultApp: finalName)
                         self.defaultAllowedApp = finalName
                     }
                     if graceSec > 0 {
@@ -576,7 +573,7 @@ final class AgentModel: ObservableObject {
             }
 
             if prompt.isDefaultApp && !requireTouchID && prompt.graceSeconds == 0 && !prompt.isManualPicker && (prompt.totalSeconds > 0 || auto) {
-                findOrLaunchAndLock(targetName: prompt.appName, graceSec: 0, setAsDefault: prompt.makeDefault)
+                findOrLaunchAndLock(targetName: prompt.appName, graceSec: 0, setAsDefault: false)   // already the default
             } else {
                 Biometric.require(reason: "allow Autopilot access to \(prompt.appName)") { [weak self] ok in
                     guard let self = self else { return }
@@ -1110,10 +1107,37 @@ final class AgentModel: ObservableObject {
         GlobalHotKeys.digit = { i in DispatchQueue.main.async { VoiceController.shared.choose(i) } }
         hotkeysReady = true
         rebind()
-        server = ControlServer { [weak self] line, reply in
+        server = ControlServer(onListening: { [weak self] ok in
+            DispatchQueue.main.async {
+                let busy = "Control port 8765 is busy: MCP cannot connect, retrying"
+                if !ok { self?.status = busy } else if self?.status == busy { self?.status = "Idle" }
+            }
+        }) { [weak self] line, reply in
             self?.handleBridgeLine(line, reply: reply)
         }
         server?.start()
+        adoptResolvedSafetySettings()
+    }
+
+    /// A looser saved value without its Keychain record (first run after an update, or an edited preference)
+    /// is not used: say so once, and save what is really in force.
+    private func adoptResolvedSafetySettings() {
+        let d = UserDefaults.standard
+        let reset = SafetyStore.wasReset(
+            modePreference: d.string(forKey: "executionMode"), mode: executionMode,
+            strictPreference: d.object(forKey: "strictTouchID") as? Bool, strict: strictTouchID,
+            gatePreference: d.object(forKey: "defaultSafariOnly") as? Bool, gate: defaultSafariOnly,
+            appPreference: d.string(forKey: "defaultAllowedApp"), app: defaultAllowedApp)
+        d.set(executionMode.rawValue, forKey: "executionMode")
+        d.set(strictTouchID, forKey: "strictTouchID")
+        d.set(defaultSafariOnly, forKey: "defaultSafariOnly")
+        d.set(defaultAllowedApp, forKey: "defaultAllowedApp")
+        SharedConfig.set("execution_mode", executionMode.rawValue)
+        SharedConfig.set("strict_touch_id", strictTouchID ? "true" : "false")
+        guard reset else { return }
+        let note = "Safety settings were reset to the safe defaults: choose them again in Settings."
+        status = note
+        VoiceController.shared.say(note, seconds: 10)
     }
 
     private func applySettings() {
@@ -1147,6 +1171,30 @@ final class AgentModel: ObservableObject {
     func resume() { stopped = false; status = "Idle" }
 
     // MARK: - Two-way JSON & legacy control bridge (127.0.0.1:8765)
+    private static let resumeRefusal = "Resume is only available in the Autopilot menu bar."
+
+    /// The app a granted request may touch: what it asked for, else the lock's own app (nil),
+    /// else the gate's default app. Nil with no lock means the gate is off.
+    private func gatedApp(_ requested: String?) -> String? {
+        if let name = requested, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return name }
+        if ScopeLock.shared.isLocked { return nil }
+        return defaultSafariOnly ? defaultAllowedApp : nil
+    }
+
+    /// Moving or removing the scope lock from the socket loosens safety: only Touch ID allows it.
+    private func confirmScopeChange(_ reason: String, reply: @escaping (String) -> Void, _ change: @escaping () -> [String: Any]) {
+        guard !stopped else { reply(Self.jsonLine(["ok": false, "error": "Autopilot is stopped."])); return }
+        // Never replace a sheet that is already up: the user could confirm the wrong thing.
+        guard !AgentLoop.shared.isTouchIDBusy else { reply(Self.jsonLine(["ok": false, "error": "Another Touch ID prompt is open."])); return }
+        Biometric.require(reason: reason) { [weak self] ok in
+            guard let self = self, ok, !self.stopped else {
+                reply(Self.jsonLine(["ok": false, "declined": true, "error": "Touch ID declined or cancelled."]))
+                return
+            }
+            reply(Self.jsonLine(change()))
+        }
+    }
+
     private func handleBridgeLine(_ line: String, reply: @escaping (String) -> Void) {
         guard line.hasPrefix("{") else {
             let parts = line.split(separator: " ").map(String.init)
@@ -1196,26 +1244,35 @@ final class AgentModel: ObservableObject {
                     reply(Self.jsonLine(ScopeLock.shared.presentSystemPicker()))
                 }
             case "lock_front":
-                DispatchQueue.main.async {
-                    reply(Self.jsonLine(ScopeLock.shared.lockToFrontWindow()))
+                DispatchQueue.main.async { [weak self] in
+                    self?.confirmScopeChange("let a local program lock Autopilot to the front window", reply: reply) {
+                        ScopeLock.shared.lockToFrontWindow()
+                    }
                 }
             case "lock_app":
                 let app = dict["app"] as? String ?? ""
                 let win = dict["window"] as? String
-                DispatchQueue.main.async {
-                    reply(Self.jsonLine(ScopeLock.shared.lockToApp(name: app, windowTitleSubstring: win)))
+                DispatchQueue.main.async { [weak self] in
+                    self?.confirmScopeChange("let a local program lock Autopilot to “\(app.prefix(40))”", reply: reply) {
+                        ScopeLock.shared.lockToApp(name: app, windowTitleSubstring: win)
+                    }
                 }
             case "lock_pid":
                 let pidVal = (dict["pid"] as? Int32) ?? Int32("\(dict["pid"] ?? "")") ?? 0
                 let preferWin = (dict["prefer_window"] as? Bool) ?? true
                 let win = dict["window"] as? String
-                DispatchQueue.main.async {
-                    reply(Self.jsonLine(ScopeLock.shared.lockToPID(pid_t(pidVal), preferWindow: preferWin, windowTitleSubstring: win)))
+                DispatchQueue.main.async { [weak self] in
+                    let name = NSRunningApplication(processIdentifier: pid_t(pidVal))?.localizedName ?? "process \(pidVal)"
+                    self?.confirmScopeChange("let a local program lock Autopilot to “\(name)”", reply: reply) {
+                        ScopeLock.shared.lockToPID(pid_t(pidVal), preferWindow: preferWin, windowTitleSubstring: win)
+                    }
                 }
             case "unlock":
-                DispatchQueue.main.async {
-                    ScopeLock.shared.unlock()
-                    reply(Self.jsonLine(["ok": true, "scopeLock": ScopeLock.shared.statusDict]))
+                DispatchQueue.main.async { [weak self] in
+                    self?.confirmScopeChange("let a local program remove Autopilot's scope lock", reply: reply) {
+                        ScopeLock.shared.unlock()
+                        return ["ok": true, "scopeLock": ScopeLock.shared.statusDict]
+                    }
                 }
             default:
                 reply(Self.jsonLine(["ok": false, "error": "Unknown scope action: \(action)"]))
@@ -1228,7 +1285,7 @@ final class AgentModel: ObservableObject {
                     reply(Self.jsonLine(["ok": false, "blocked": true, "error": err ?? "Access denied."]))
                     return
                 }
-                let effectiveApp = (appName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? appName : (self.defaultSafariOnly ? self.defaultAllowedApp : nil)
+                let effectiveApp = self.gatedApp(appName)
                 DispatchQueue.global(qos: .userInitiated).async {
                     let res = AgentLoop.shared.observeFrontApp(appName: effectiveApp)
                     reply(Self.jsonLine(res))
@@ -1243,7 +1300,7 @@ final class AgentModel: ObservableObject {
                     reply(Self.jsonLine(["ok": false, "blocked": true, "error": err ?? "Access denied."]))
                     return
                 }
-                let effectiveApp = (appName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? appName : (self.defaultSafariOnly ? self.defaultAllowedApp : nil)
+                let effectiveApp = self.gatedApp(appName)
                 DispatchQueue.global(qos: .userInitiated).async {
                     let res = AgentLoop.shared.captureSoMPreview(showOverlay: showOverlay, appName: effectiveApp)
                     reply(Self.jsonLine(res))
@@ -1263,41 +1320,55 @@ final class AgentModel: ObservableObject {
             }
         case "run_task":
             let appName = dict["app"] as? String
-            ensureAppAccess(requestedApp: appName) { granted, err in
+            ensureAppAccess(requestedApp: appName) { [weak self] granted, err in
+                guard let self = self else { return }
                 guard granted else {
                     reply(Self.jsonLine(["ok": false, "blocked": true, "error": err ?? "Access denied."]))
                     return
                 }
-                AgentLoop.shared.runExternalTask(dict) { res in
+                var gated = dict
+                gated["app"] = self.gatedApp(appName)
+                AgentLoop.shared.runExternalTask(gated) { res in
                     reply(Self.jsonLine(res))
                 }
             }
         case "act":
             let appName = dict["app"] as? String
-            ensureAppAccess(requestedApp: appName) { granted, err in
+            ensureAppAccess(requestedApp: appName) { [weak self] granted, err in
+                guard let self = self else { return }
                 guard granted else {
                     reply(Self.jsonLine(["ok": false, "blocked": true, "error": err ?? "Access denied."]))
                     return
                 }
-                AgentLoop.shared.executeExternalAction(dict) { res in
+                var gated = dict
+                gated["app"] = self.gatedApp(appName)
+                AgentLoop.shared.executeExternalAction(gated) { res in
                     reply(Self.jsonLine(res))
                 }
             }
         case "goal":
             let text = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { reply(Self.jsonLine(["ok": false, "error": "Missing goal text"])); return }
-            DispatchQueue.main.async { [weak self] in
+            let appName = dict["app"] as? String
+            ensureAppAccess(requestedApp: appName) { [weak self] granted, err in
                 guard let self = self else { return }
-                guard !self.stopped else { reply(Self.jsonLine(["ok": false, "error": "Autopilot is stopped"])); return }
-                AgentLoop.shared.start(goal: text)
-                reply(Self.jsonLine(["ok": true, "started": text, "mode": self.executionMode.rawValue]))
+                guard granted else {
+                    reply(Self.jsonLine(["ok": false, "blocked": true, "error": err ?? "Access denied."]))
+                    return
+                }
+                if let error = AgentLoop.shared.startBridgeGoal(text, appName: self.gatedApp(appName)) {
+                    reply(Self.jsonLine(["ok": false, "error": error]))
+                } else {
+                    reply(Self.jsonLine(["ok": true, "started": text, "mode": self.executionMode.rawValue]))
+                }
             }
         case "steer":
             let text = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { reply(Self.jsonLine(["ok": false, "error": "Missing steer text"])); return }
             DispatchQueue.main.async {
-                AgentLoop.shared.steer(text)
-                reply(Self.jsonLine(["ok": true, "steered": text]))
+                reply(Self.jsonLine(AgentLoop.shared.steerBridgeTask(text)
+                    ? ["ok": true, "steered": text]
+                    : ["ok": false, "error": "No running task that was started over the bridge."]))
             }
         case "stop":
             DispatchQueue.main.async { [weak self] in
@@ -1305,10 +1376,7 @@ final class AgentModel: ObservableObject {
                 reply(Self.jsonLine(["ok": true, "stopped": true]))
             }
         case "resume":
-            DispatchQueue.main.async { [weak self] in
-                self?.resume()
-                reply(Self.jsonLine(["ok": true, "stopped": false]))
-            }
+            reply(Self.jsonLine(["ok": false, "error": Self.resumeRefusal]))
         case "selftest":
             let checks = Self.runSelfTests()
             let allOK = checks.allSatisfy { ($0["ok"] as? Bool) == true }
@@ -1340,6 +1408,12 @@ final class AgentModel: ObservableObject {
         out.append(["name": "parse_openrouter", "ok": !s2.isLocalOnly && s2.needsAPIKey])
         let s3 = CustomBrainSpec.parse("cli: codex exec --skip-git-repo-check")
         out.append(["name": "parse_cli", "ok": !s3.isLocalOnly && !s3.needsAPIKey])
+        let e1 = CustomBrainSpec.parse("https://api.openai.com/v1 | m"), e2 = CustomBrainSpec.parse("https://API.openai.com:443/x | n")
+        let e3 = CustomBrainSpec.parse("https://api.openai.com.evil.example/v1 | m"), e4 = CustomBrainSpec.parse("http://api.openai.com/v1 | m")
+        let e5 = CustomBrainSpec.parse("http://127.0.0.1:1234/v1 | m"), e6 = CustomBrainSpec.parse("http://127.0.0.1@evil.example/v1 | m")
+        out.append(["name": "api_key_bound_to_server", "ok": e1.keyAccount == e2.keyAccount && e1.keyAccount != e3.keyAccount
+            && e1.keyAccount != e4.keyAccount && e1.keyAccount != KeychainStore.defaultAccount
+            && !e1.isInsecureRemote && e4.isInsecureRemote && !e5.isInsecureRemote && e6.isInsecureRemote])
 
         let rSafe = Guard.classifyAction(AgentAction(kind: .hover, reason: "hover menu"), targetRole: "AXButton", targetLabel: "View", windowTitle: "Notes")
         let rMed = Guard.classifyAction(AgentAction(kind: .click, reason: "click View"), targetRole: "AXButton", targetLabel: "View", windowTitle: "Notes")
@@ -1433,7 +1507,76 @@ final class AgentModel: ObservableObject {
             return false
         }()
         out.append(["name": "safari_default_access_policy", "ok": pol1 && pol2 && pol3 && pol4 && pol5 && pol6 && pol7])
-        return out
+
+        let key = ControlServer.makeToken() ?? ""
+        let other = ControlServer.makeToken() ?? ""
+        let json = "{\"cmd\":\"stop\",\"token\":\"\(key)\"}"
+        let accepted = key.count == 64 && key != other
+            && ControlServer.authorize("\(key) move 1 2", token: key) == "move 1 2"
+            && ControlServer.authorize(json, token: key) == json
+        let rejected = ["", "status", "stop", key, "\(other) status", "POST / HTTP/1.1", "GET /?t=\(key) HTTP/1.1",
+                        "Host: 127.0.0.1:8765", "{\"cmd\":\"stop\"}", "{\"cmd\":\"stop\",\"token\":\"\(other)\"}", "{broken"]
+            .allSatisfy { ControlServer.authorize($0, token: key) == nil }
+            && ControlServer.authorize("x status", token: "") == nil
+        let tokenFile = FileManager.default.temporaryDirectory.appendingPathComponent("autopilot-selftest-\(UUID().uuidString)")
+        let wrote = ControlServer.writeToken(other, to: tokenFile) && ControlServer.writeToken(key, to: tokenFile)
+        let perms = (try? FileManager.default.attributesOfItem(atPath: tokenFile.path))?[.posixPermissions] as? Int
+        let stored = (try? String(contentsOf: tokenFile, encoding: .utf8)) == key
+        unlink(tokenFile.path)
+        out.append(["name": "control_token", "ok": accepted && rejected && wrote && perms == 0o600 && stored])
+
+        let modes = SafetyStore.resolveMode(preference: "skydiveFlow", confirmed: "skydiveFlow") == .skydiveFlow
+            && SafetyStore.resolveMode(preference: "stepByStep", confirmed: "stepByStep") == .stepByStep
+            && SafetyStore.resolveMode(preference: "skydiveFlow", confirmed: nil) == .dryRun
+            && SafetyStore.resolveMode(preference: "skydiveFlow", confirmed: "stepByStep") == .dryRun
+            && SafetyStore.resolveMode(preference: nil, confirmed: "skydiveFlow") == .dryRun
+            && SafetyStore.resolveMode(preference: "junk", confirmed: "junk") == .dryRun
+        let strict = !SafetyStore.resolveStrict(preference: false, confirmed: "off")
+            && SafetyStore.resolveStrict(preference: false, confirmed: nil)
+            && SafetyStore.resolveStrict(preference: true, confirmed: "off")
+            && SafetyStore.resolveStrict(preference: nil, confirmed: "off")
+        out.append(["name": "safety_state_confirmation", "ok": modes && strict])
+
+        let gate = !SafetyStore.resolveSafariOnly(preference: false, confirmed: "off")
+            && SafetyStore.resolveSafariOnly(preference: false, confirmed: nil)
+            && SafetyStore.resolveSafariOnly(preference: true, confirmed: "off")
+            && SafetyStore.resolveSafariOnly(preference: nil, confirmed: "off")
+            && SafetyStore.resolveDefaultApp(preference: "Notes", confirmed: "Notes") == "Notes"
+            && SafetyStore.resolveDefaultApp(preference: "Notes", confirmed: nil) == "Safari"
+            && SafetyStore.resolveDefaultApp(preference: "Terminal", confirmed: "Notes") == "Safari"
+            && SafetyStore.resolveDefaultApp(preference: nil, confirmed: "Notes") == "Safari"
+            && SafetyStore.resolveDefaultApp(preference: "  ", confirmed: "  ") == "Safari"
+        out.append(["name": "access_gate_confirmation", "ok": gate])
+
+        func reset(_ mode: String?, _ resolved: ExecutionMode, strict: Bool? = nil, gate: Bool? = nil, app: String? = nil) -> Bool {
+            SafetyStore.wasReset(modePreference: mode, mode: resolved, strictPreference: strict, strict: true,
+                                 gatePreference: gate, gate: true, appPreference: app, app: "Safari")
+        }
+        out.append(["name": "safety_reset_notice", "ok": reset("skydiveFlow", .dryRun) && reset("stepByStep", .dryRun)
+            && reset(nil, .dryRun, strict: false) && reset(nil, .dryRun, gate: false) && reset(nil, .dryRun, app: "Notes")
+            && !reset(nil, .dryRun) && !reset("dryRun", .dryRun, strict: true, gate: true, app: "safari")
+            && !reset("skydiveFlow", .skydiveFlow) && !reset("junk", .dryRun)])
+
+        let large = CGSize(width: 900, height: 600), line = CGSize(width: 500, height: 22)
+        out.append(["name": "snap_large_text_inputs", "ok": AgentLoop.snapAccepts(role: "AXTextField", secure: false, size: line)
+            && AgentLoop.snapAccepts(role: "AXTextArea", secure: false, size: large)
+            && AgentLoop.snapAccepts(role: "AXGroup", secure: true, size: large)
+            && !AgentLoop.snapAccepts(role: "AXGroup", secure: false, size: large)
+            && !AgentLoop.snapAccepts(role: "AXStaticText", secure: false, size: line)])
+
+        out.append(["name": "waiting_step_keeps_plate", "ok": AgentLoop.settled(.idle, pendingPlate: "Step 1") == .agentStep("Step 1")
+            && AgentLoop.settled(.idle, pendingPlate: nil) == .idle
+            && AgentLoop.settled(.listening, pendingPlate: "Step 1") == .listening])
+
+        out.append(["name": "ax_timeout_is_secure", "ok": AX.readsAsSecure(.cannotComplete, nil)
+            && AX.readsAsSecure(.success, AX.secureRole) && !AX.readsAsSecure(.success, "AXTextField")
+            && !AX.readsAsSecure(.noValue, nil) && !AX.readsAsSecure(.attributeUnsupported, nil)])
+
+        let open = (authorized: true, ended: false), done = (authorized: true, ended: true)
+        let silent = (authorized: false, ended: false)
+        out.append(["name": "control_connection_cap", "ok": ControlServer.victim([open, silent, done, silent]) == 1
+            && ControlServer.victim([open, done, done]) == 1 && ControlServer.victim([open, open]) == 0])
+        return out + Guard.selfTests()
     }
 
     func startGraceCountdown() {
@@ -1493,12 +1636,12 @@ final class AgentModel: ObservableObject {
         }
     }
 
-    // MARK: commands from the brain: move X Y | click X Y | show | hide | stop | resume | status
+    // MARK: commands from the brain: move X Y | click X Y | show | hide | stop | status
     private func run(_ p: [String]) -> String {
         guard let cmd = p.first else { return "ok" }
         switch cmd {
         case "stop": stop(); return "stopped"
-        case "resume": resume(); return "ok"
+        case "resume": return "refused: \(Self.resumeRefusal)"
         case "status": return stopped ? "stopped" : "idle"
         default: break
         }

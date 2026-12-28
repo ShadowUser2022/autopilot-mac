@@ -9,7 +9,7 @@ Use this workflow whenever the user asks Antigravity to inspect, point at, or op
 
 ## 1. Preflight & Auto-Launch
 
-1. Call `autopilot_status` first. The MCP bridge auto-launches `Autopilot.app` in the background (`open -g`) if it is not running yet.
+1. Call `autopilot_status` first. The MCP bridge auto-launches `Autopilot.app` in the background (`open -g`) if it is not running yet. The bridge authenticates itself with the per-launch token in `~/Library/Application Support/autopilot-mac/control.token`; never talk to the port by hand or copy the token anywhere.
 2. Check:
    - `axTrusted == true`: if `false`, tell the user to grant Accessibility to `Autopilot.app` in System Settings > Privacy & Security > Accessibility.
    - `executionMode`:
@@ -42,12 +42,16 @@ Call `autopilot_run_task(goal, context, app, max_steps)` when the user wants Aut
 
 - If `status` returns `"dry_run"`, tell the user what Autopilot would do and how to switch `Mode` in the menu bar (`Step-by-step` or `SkyDive Flow`).
 - If `status` returns `"yielded"`, report that Autopilot paused because the user moved their mouse.
-- If `status` returns `"stopped"`, stop immediately and report it.
+- If `status` returns `"stopped"`, stop immediately and report it. Only the user can resume, from the Autopilot menu bar; do not try to resume over the bridge.
+- `goal`, `run_task` and `act` go through the same app access gate as `observe`. `steer` works only on a running task that was started over the bridge.
 
 ## 5. Window & App Scope Lock (`autopilot_scope`)
 
 - Use `autopilot_scope(action: "pick")` to open the native macOS `SCContentSharingPicker` (with the purple window-sharing indicator), or `lock_front` / `lock_app` to lock Autopilot strictly to a single window or app.
+- `lock_front`, `lock_app` and `unlock` ask the user for Touch ID. If it is declined, do not retry; report it.
 - Use `autopilot_scope(action: "status")` to inspect the active lock and `unlock` to return to full-Mac mode. Under a lock, `AX`, screenshots, clicks, and global shortcuts outside the locked target are blocked in code.
+
+`autopilot_som(out: ...)` accepts only a `.jpg` / `.jpeg` path inside `~/Library/Application Support/autopilot-mac/som` (a bare file name goes there) or a temporary folder.
 
 ## 6. Background Safari JS, 5s Access Gate & Publishing Safety
 

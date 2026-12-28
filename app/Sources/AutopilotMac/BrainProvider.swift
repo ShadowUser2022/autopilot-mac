@@ -5,8 +5,8 @@ protocol BrainProvider {
     var id: String { get }
     var displayName: String { get }
     var isLocalOnly: Bool { get }
-    func ask(prompt: String, json: Bool, timeout: TimeInterval, effort: String?) -> (String?, String?)
-    func askWithImage(prompt: String, jpeg: Data, json: Bool, timeout: TimeInterval) -> (String?, String?)
+    func ask(prompt: String, json: Bool, timeout: TimeInterval, effort: String?, cancel: CancelToken?) -> (String?, String?)
+    func askWithImage(prompt: String, jpeg: Data, json: Bool, timeout: TimeInterval, cancel: CancelToken?) -> (String?, String?)
 }
 
 /// Parses a single-line string in Settings > Models > Custom into Ollama, OpenAI-compatible API, or a CLI tool.
@@ -108,6 +108,25 @@ struct CustomBrainSpec: Equatable {
         }
     }
 
+    /// Where this line sends data. A saved API key and the screenshot consent are tied to it.
+    var endpointID: String {
+        switch kind {
+        case .ollama: return "ollama"
+        case .openAICompat(let u, _, _, _):
+            let scheme = (u.scheme ?? "").lowercased()
+            return "\(scheme)://\((u.host ?? "").lowercased()):\(u.port ?? (scheme == "https" ? 443 : 80))"
+        case .cli(let cmd): return "cli:\(cmd)"
+        }
+    }
+
+    var keyAccount: String { "\(KeychainStore.defaultAccount)@\(endpointID)" }
+
+    /// A remote server over plain http would expose the key and the prompt on the network.
+    var isInsecureRemote: Bool {
+        if case .openAICompat(let u, _, let isLocal, _) = kind { return !isLocal && u.scheme?.lowercased() != "https" }
+        return false
+    }
+
     var shortName: String {
         switch kind {
         case .ollama(let m): return "Ollama (\(m))"
@@ -129,11 +148,13 @@ struct CustomBrainSpec: Equatable {
             if isLocal {
                 return "Local OpenAI API · \(host) · model: \(m) · stays on Mac"
             }
-            let auth = envKey.map { "env:\($0)" } ?? (KeychainStore.hasSecret() ? "Keychain OK" : "needs API key in Keychain")
+            if isInsecureRemote { return "Blocked · \(host) · plain http is allowed only for this Mac, use https://" }
+            let auth = envKey.map { "env:\($0)" } ?? (KeychainStore.hasSecret(account: keyAccount) ? "Keychain OK" : "needs API key in Keychain")
             return "OpenAI-compatible API · \(host) · \(m) · \(auth)"
         case .cli(let cmd):
             let bin = cmd.split(separator: " ").first.map(String.init) ?? ""
-            return bin.isEmpty ? "Enter a CLI command after cli:" : "Subscription CLI · \(bin) · text/JSON only"
+            if bin.isEmpty { return "Enter a CLI command after cli:" }
+            return "Subscription CLI · \(bin) · text/JSON only" + (KeychainStore.isAllowedCLI(cmd) ? "" : " · not allowed yet")
         }
     }
 }
@@ -146,35 +167,35 @@ final class CustomBrainProvider: BrainProvider {
 
     init(spec: CustomBrainSpec) { self.spec = spec }
 
-    func ask(prompt: String, json: Bool, timeout: TimeInterval, effort: String?) -> (String?, String?) {
+    func ask(prompt: String, json: Bool, timeout: TimeInterval, effort: String?, cancel: CancelToken?) -> (String?, String?) {
         switch spec.kind {
         case .ollama(let model):
-            return askOllama(model: model, prompt: prompt, images: [], json: json, timeout: timeout)
+            return askOllama(model: model, prompt: prompt, images: [], json: json, timeout: timeout, cancel: cancel)
         case .openAICompat(let baseURL, let model, let isLocalhost, let envKeyName):
             return askOpenAI(baseURL: baseURL, model: model, isLocalhost: isLocalhost, envKeyName: envKeyName,
-                             prompt: prompt, jpeg: nil, json: json, timeout: timeout)
+                             prompt: prompt, jpeg: nil, json: json, timeout: timeout, cancel: cancel)
         case .cli(let commandLine):
-            return askCLI(commandLine: commandLine, prompt: prompt, json: json, timeout: timeout)
+            return askCLI(commandLine: commandLine, prompt: prompt, json: json, timeout: timeout, cancel: cancel)
         }
     }
 
-    func askWithImage(prompt: String, jpeg: Data, json: Bool, timeout: TimeInterval) -> (String?, String?) {
+    func askWithImage(prompt: String, jpeg: Data, json: Bool, timeout: TimeInterval, cancel: CancelToken?) -> (String?, String?) {
         switch spec.kind {
         case .ollama(let model):
             let lower = model.lowercased()
             let visionCapable = lower.contains("vl") || lower.contains("vision") || lower.contains("llava") || lower.contains("gemma3")
             let chosen = visionCapable ? model : (SharedConfig.loadModel() ?? model)
-            return askOllama(model: chosen, prompt: prompt, images: [jpeg.base64EncodedString()], json: json, timeout: max(timeout, 120))
+            return askOllama(model: chosen, prompt: prompt, images: [jpeg.base64EncodedString()], json: json, timeout: max(timeout, 120), cancel: cancel)
         case .openAICompat(let baseURL, let model, let isLocalhost, let envKeyName):
             return askOpenAI(baseURL: baseURL, model: model, isLocalhost: isLocalhost, envKeyName: envKeyName,
-                             prompt: prompt, jpeg: jpeg, json: json, timeout: timeout)
+                             prompt: prompt, jpeg: jpeg, json: json, timeout: timeout, cancel: cancel)
         case .cli:
             return (nil, "Custom CLI does not support direct image blocks. Use an Ollama or API vision model.")
         }
     }
 
     // MARK: - Ollama (127.0.0.1:11434)
-    private func askOllama(model: String, prompt: String, images: [String], json: Bool, timeout: TimeInterval) -> (String?, String?) {
+    private func askOllama(model: String, prompt: String, images: [String], json: Bool, timeout: TimeInterval, cancel: CancelToken?) -> (String?, String?) {
         var msg: [String: Any] = ["role": "user", "content": prompt]
         if !images.isEmpty { msg["images"] = images }
         var body: [String: Any] = [
@@ -193,7 +214,7 @@ final class CustomBrainProvider: BrainProvider {
         let sem = DispatchSemaphore(value: 0)
         var outText: String?
         var errMsg: String?
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
             defer { sem.signal() }
             if let err = err { errMsg = "Ollama error: \(err.localizedDescription)"; return }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -210,7 +231,9 @@ final class CustomBrainProvider: BrainProvider {
             } else {
                 errMsg = "Unexpected Ollama response."
             }
-        }.resume()
+        }
+        cancel?.onCancel { task.cancel() }
+        task.resume()
         _ = sem.wait(timeout: .now() + timeout + 2)
         guard let raw = outText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return (nil, errMsg ?? "Ollama did not answer (is it running?).")
@@ -220,7 +243,10 @@ final class CustomBrainProvider: BrainProvider {
 
     // MARK: - OpenAI-Compatible API (OpenRouter, OpenAI, Gemini OpenAI endpoint, LM Studio, etc.)
     private func askOpenAI(baseURL: URL, model: String, isLocalhost: Bool, envKeyName: String?,
-                           prompt: String, jpeg: Data?, json: Bool, timeout: TimeInterval) -> (String?, String?) {
+                           prompt: String, jpeg: Data?, json: Bool, timeout: TimeInterval, cancel: CancelToken?) -> (String?, String?) {
+        if spec.isInsecureRemote {
+            return (nil, "Blocked: plain http is allowed only for 127.0.0.1 / localhost. Use https:// in Settings > Models > Custom.")
+        }
         var apiKey = ""
         if let env = envKeyName {
             guard let v = ProcessInfo.processInfo.environment[env], !v.isEmpty else {
@@ -228,8 +254,8 @@ final class CustomBrainProvider: BrainProvider {
             }
             apiKey = v
         } else if !isLocalhost {
-            guard let v = KeychainStore.load(), !v.isEmpty else {
-                return (nil, "No API key in macOS Keychain. Paste it in Settings > Models > Custom.")
+            guard let v = KeychainStore.load(account: spec.keyAccount), !v.isEmpty else {
+                return (nil, "No API key for this server in macOS Keychain. Open Settings > Models > Custom to add it (or link the key saved earlier).")
             }
             apiKey = v
         }
@@ -266,7 +292,7 @@ final class CustomBrainProvider: BrainProvider {
         let sem = DispatchSemaphore(value: 0)
         var outText: String?
         var errMsg: String?
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
             defer { sem.signal() }
             if let err = err { errMsg = "API error: \(err.localizedDescription)"; return }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -292,7 +318,10 @@ final class CustomBrainProvider: BrainProvider {
                     outText = arr.compactMap { $0["text"] as? String }.joined(separator: "\n")
                 }
             }
-        }.resume()
+        }
+        task.delegate = SameOriginRedirects()
+        cancel?.onCancel { task.cancel() }
+        task.resume()
         _ = sem.wait(timeout: .now() + timeout + 2)
         guard let raw = outText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return (nil, errMsg ?? "API did not return a reply.")
@@ -307,10 +336,13 @@ final class CustomBrainProvider: BrainProvider {
     }
 
     // MARK: - Custom Subscription CLI (safe argument splitting, no shell interpolation of prompt)
-    private func askCLI(commandLine: String, prompt: String, json: Bool, timeout: TimeInterval) -> (String?, String?) {
+    private func askCLI(commandLine: String, prompt: String, json: Bool, timeout: TimeInterval, cancel: CancelToken?) -> (String?, String?) {
         let tokens = Self.splitShellTokens(commandLine)
         guard let rawBin = tokens.first, !rawBin.isEmpty else {
             return (nil, "Custom CLI command is empty (expected e.g. cli: codex exec --skip-git-repo-check).")
+        }
+        guard KeychainStore.isAllowedCLI(commandLine) else {
+            return (nil, "This CLI command is not allowed yet. Open Settings > Models > Custom and press Allow.")
         }
         guard let exePath = Self.resolveExecutable(rawBin) else {
             return (nil, "Executable not found: \(rawBin)")
@@ -339,43 +371,19 @@ final class CustomBrainProvider: BrainProvider {
         env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
         p.environment = env
 
-        let out = Pipe(), err = Pipe()
-        p.standardOutput = out
-        p.standardError = err
-        let inp = Pipe()
-        if useStdin {
-            p.standardInput = inp
-        } else {
-            p.standardInput = FileHandle.nullDevice
-        }
-
+        Brain.registerActiveProcess(p)
+        defer { Brain.clearActiveProcess(p) }
+        let res: ProcessRunner.Output
         do {
-            Brain.registerActiveProcess(p)
-            try p.run()
+            res = try ProcessRunner.run(p, input: useStdin ? Data(fullPrompt.utf8) : nil, timeout: timeout, cancel: cancel)
         } catch {
-            Brain.clearActiveProcess(p)
             return (nil, "Could not start \(rawBin): \(error.localizedDescription)")
         }
+        if res.timedOut { return (nil, "\(rawBin) timed out.") }
 
-        if useStdin {
-            if let d = fullPrompt.data(using: .utf8) {
-                inp.fileHandleForWriting.write(d)
-            }
-            try? inp.fileHandleForWriting.close()
-        }
-
-        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-        var errData = Data()
-        let errGroup = DispatchGroup(); errGroup.enter()
-        DispatchQueue.global(qos: .utility).async { errData = err.fileHandleForReading.readDataToEndOfFile(); errGroup.leave() }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        errGroup.wait(); p.waitUntilExit(); killer.cancel()
-        Brain.clearActiveProcess(p)
-
-        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if p.terminationStatus != 0 || text.isEmpty {
-            let e = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let text = String(data: res.stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if res.status != 0 || text.isEmpty {
+            let e = String(data: res.stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return (nil, e.isEmpty ? "\(rawBin) did not answer." : String(e.prefix(160)))
         }
         return (json ? Brain.extractJSON(text) : Brain.plain(text), nil)
@@ -415,5 +423,14 @@ final class CustomBrainProvider: BrainProvider {
         }
         if !cur.isEmpty { result.append(cur) }
         return result
+    }
+}
+
+/// A redirect must not carry the prompt or the API key to another server.
+private final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        let a = task.originalRequest?.url, b = request.url
+        completionHandler(a?.scheme == b?.scheme && a?.host == b?.host && a?.port == b?.port ? request : nil)
     }
 }

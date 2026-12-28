@@ -474,20 +474,18 @@ final class ScopeLock: ObservableObject {
         }
 
         if action.kind == .key {
-            let norm = action.text.lowercased()
-                .split(whereSeparator: { $0 == "+" || $0 == " " || $0 == "-" })
-                .map(String.init)
-                .joined(separator: "+")
+            guard let norm = KeyCombo(action.text)?.canonical else {
+                return (false, "Unknown key combination \(action.text) is blocked under Scope Lock.")
+            }
             let globalBlocked: Set<String> = [
-                "cmd+tab", "command+tab", "cmd+shift+tab",
-                "cmd+space", "command+space",
+                "cmd+tab", "cmd+shift+tab", "cmd+space",
                 "ctrl+up", "ctrl+down", "ctrl+left", "ctrl+right",
-                "f11", "cmd+alt+esc", "cmd+option+esc", "command+option+escape"
+                "f11", "cmd+alt+esc", "cmd+alt+shift+esc"
             ]
             if globalBlocked.contains(norm) {
                 return (false, "Global shortcut \(action.text) is blocked under Scope Lock.")
             }
-            if s.mode == .window && (norm == "cmd+q" || norm == "command+q" || norm == "cmd+h" || norm == "command+h") {
+            if s.mode == .window && (norm == "cmd+q" || norm == "cmd+h") {
                 return (false, "App-wide shortcut \(action.text) is blocked in single-window lock.")
             }
         }

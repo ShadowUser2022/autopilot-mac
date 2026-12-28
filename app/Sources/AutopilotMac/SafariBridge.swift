@@ -6,7 +6,7 @@ import Foundation
 /// Background, non-focus Safari DOM reader & executor using hardcoded JS templates over Apple Events.
 /// Never accepts arbitrary JS strings from models/MCP, blocks auth/payment/password DOM mutations,
 /// aligns screen coordinates via `AXWebArea`, pins `(windowID, tabIndex)` during tasks,
-/// and falls back to silent `AX` when a site ignores synthetic clicks or opens a native file sheet.
+/// and falls back to `AX` for native file sheets and elements it cannot reach. A sent click is never repeated.
 final class SafariBridge {
     static let shared = SafariBridge()
 
@@ -17,6 +17,8 @@ final class SafariBridge {
         let label: String
         let isFileTrigger: Bool
         let frame: CGRect
+        /// The label is typed or field content, not the name of a control.
+        var fromValue = false
     }
 
     struct PinnedTab: Equatable {
@@ -27,7 +29,6 @@ final class SafariBridge {
 
     private let stateLock = NSLock()
     private var pinnedTab: PinnedTab?
-    private var cachedItemsByUID: [String: DOMItem] = [:]
     private var cachedOrder: [DOMItem] = []
 
     private init() {}
@@ -39,15 +40,8 @@ final class SafariBridge {
     func clearPin() {
         stateLock.lock()
         pinnedTab = nil
-        cachedItemsByUID = [:]
         cachedOrder = []
         stateLock.unlock()
-    }
-
-    func cachedItem(forUID uid: String) -> DOMItem? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return cachedItemsByUID[uid]
     }
 
     func cachedItem(matchingPoint pt: CGPoint) -> DOMItem? {
@@ -159,42 +153,26 @@ final class SafariBridge {
     private func runAppleScript(_ source: String, timeout: TimeInterval = 4.5) -> (output: String?, error: String?) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        let stdinPipe = Pipe()
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        p.standardInput = stdinPipe
-        p.standardOutput = outPipe
-        p.standardError = errPipe
-
+        // Drains both pipes while it runs and kills a script that ignores the deadline.
+        let res: ProcessRunner.Output
         do {
-            try p.run()
+            res = try ProcessRunner.run(p, input: Data(source.utf8), timeout: timeout)
         } catch {
             return (nil, "Failed to run osascript: \(error.localizedDescription)")
         }
+        if res.timedOut { return (nil, "Safari AppleScript timed out.") }
 
-        stdinPipe.fileHandleForWriting.write(Data(source.utf8))
-        try? stdinPipe.fileHandleForWriting.close()
+        let outStr = String(data: res.stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let errStr = String(data: res.stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-        let sem = DispatchSemaphore(value: 0)
-        p.terminationHandler = { _ in sem.signal() }
-        if sem.wait(timeout: .now() + timeout) == .timedOut {
-            if p.isRunning { p.terminate() }
-            return (nil, "Safari AppleScript timed out.")
-        }
-
-        let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        if p.terminationStatus != 0 {
+        if res.status != 0 {
             if errStr.contains("-1743") {
                 return (nil, "Allow Autopilot to control Safari in System Settings > Privacy & Security > Automation.")
             }
             if errStr.contains("Allow JavaScript from Apple Events") {
                 return (nil, "Enable Safari > Develop > Allow JavaScript from Apple Events.")
             }
-            return (nil, errStr.isEmpty ? "Safari AppleScript failed (\(p.terminationStatus))." : errStr)
+            return (nil, errStr.isEmpty ? "Safari AppleScript failed (\(res.status))." : errStr)
         }
         return (outStr, nil)
     }
@@ -315,7 +293,6 @@ final class SafariBridge {
         }
 
         var out: [DOMItem] = []
-        var byUID: [String: DOMItem] = [:]
         for entry in (parsed["items"] as? [[String: Any]] ?? []) {
             guard let uid = entry["uid"] as? String,
                   let tag = entry["tag"] as? String,
@@ -323,16 +300,14 @@ final class SafariBridge {
             let label = (entry["label"] as? String) ?? ""
             let isFile = (entry["isFile"] as? Bool) ?? false
             let frame = mapRect(entry)
-            let item = DOMItem(uid: uid, tag: tag, axRole: axRole, label: label, isFileTrigger: isFile, frame: frame)
-            out.append(item)
-            byUID[uid] = item
+            out.append(DOMItem(uid: uid, tag: tag, axRole: axRole, label: label, isFileTrigger: isFile, frame: frame,
+                              fromValue: (entry["fromValue"] as? Bool) ?? false))
         }
 
         let iframes = (parsed["iframes"] as? [[String: Any]] ?? []).map { mapRect($0) }
 
         stateLock.lock()
         cachedOrder = out
-        cachedItemsByUID = byUID
         stateLock.unlock()
 
         return (out, pageTitle.isEmpty ? tabInfo.title : pageTitle, iframes, nil)
@@ -340,12 +315,16 @@ final class SafariBridge {
 
     // MARK: - Double-Checked Non-Mouse Execution
 
+    /// With `ok`, a non-nil `error` means the action was sent but its effect could not be confirmed.
+    /// `isCancelled` must be thread-safe; after it turns true nothing more is sent to the page.
     func executeAction(
         _ action: AgentAction,
         domItem: DOMItem?,
         safariPID: pid_t,
-        enforceTaskPin: Bool
+        enforceTaskPin: Bool,
+        isCancelled: () -> Bool
     ) -> (ok: Bool, needsAXFallback: Bool, error: String?) {
+        if isCancelled() { return (false, false, nil) }
         if domItem?.isFileTrigger == true {
             return (false, true, nil)
         }
@@ -357,6 +336,8 @@ final class SafariBridge {
         if Self.isAuthOrSensitiveURL(tabInfo.url) {
             return (false, true, nil)
         }
+        // Looking up the tab can take seconds; every branch below changes the page.
+        if isCancelled() { return (false, false, nil) }
 
         switch action.kind {
         case .click, .doubleClick, .rightClick:
@@ -426,7 +407,8 @@ final class SafariBridge {
             guard let raw = raw, err == nil,
                   let data = raw.data(using: .utf8),
                   let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return (false, true, err)
+                // The script may have run before the reply was lost: a fallback click could press it twice.
+                return (false, false, err ?? "Safari did not confirm the click. Check the page before retrying.")
             }
             if (j["isFile"] as? Bool) == true {
                 return (false, true, nil)
@@ -439,7 +421,7 @@ final class SafariBridge {
                 return (false, false, "Safari element changed before click (\(reason)).")
             }
 
-            // Protection #2: verify DOM changed after synthetic click; if ignored, do 1 silent background AXPress.
+            // Protection #2: check that the DOM changed. No change is reported as unverified, never pressed again.
             let beforeSig = (j["beforeSig"] as? String) ?? ""
             Thread.sleep(forTimeInterval: 0.22)
             let sigJS = """
@@ -462,10 +444,8 @@ final class SafariBridge {
             })()
             """
             let (afterSig, _) = doJavaScript(sigJS, inTab: pin)
-            if let afterSig = afterSig, !beforeSig.isEmpty, afterSig == beforeSig {
-                _ = trySilentAXPress(at: CGPoint(x: item.frame.midX, y: item.frame.midY), safariPID: safariPID)
-            }
-            return (true, false, nil)
+            let changed = afterSig != nil && !beforeSig.isEmpty && afterSig != beforeSig
+            return (true, false, changed ? nil : "Click sent, but the page showed no change.")
 
         case .type:
             guard let item = domItem else {
@@ -544,16 +524,16 @@ final class SafariBridge {
             return (true, false, nil)
 
         case .key:
-            let norm = action.text.lowercased()
-                .split(whereSeparator: { $0 == "+" || $0 == " " || $0 == "-" })
-                .map(String.init)
-                .joined(separator: "+")
+            guard let combo = KeyCombo(action.text) else {
+                return (false, false, "Unknown key combination \(action.text).")
+            }
+            let norm = combo.canonical
 
-            if norm == "cmd+r" || norm == "command+r" {
+            if norm == "cmd+r" {
                 let (_, err) = doJavaScript("location.reload(); 'ok';", inTab: pin)
                 return (err == nil, false, err)
             }
-            if norm == "cmd+a" || norm == "command+a" {
+            if norm == "cmd+a" {
                 let js = """
                 (function(){
                   var el = document.activeElement;
@@ -565,7 +545,7 @@ final class SafariBridge {
                 let (_, err) = doJavaScript(js, inTab: pin)
                 return (err == nil, false, err)
             }
-            if norm == "cmd+v" || norm == "command+v" {
+            if norm == "cmd+v" {
                 let clip = Guard.validateClipboardPaste()
                 guard clip.ok else {
                     return (false, false, "Blocked paste: \(clip.reason)")
@@ -593,18 +573,19 @@ final class SafariBridge {
                 })()
                 """
                 let (raw, err) = doJavaScript(js, inTab: pin)
-                if let raw = raw, err == nil,
-                   let data = raw.data(using: .utf8),
-                   let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   (j["ok"] as? Bool) == true {
-                    return (true, false, nil)
+                guard let raw = raw, err == nil,
+                      let data = raw.data(using: .utf8),
+                      let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    // It may have pasted already: a fallback cmd+v could paste twice.
+                    return (false, false, err ?? "Safari did not confirm the paste.")
                 }
+                // ok:false means the script touched nothing, so the native paste is safe to try.
+                return (j["ok"] as? Bool) == true ? (true, false, nil) : (false, true, nil)
+            }
+            if combo.cmd {
                 return (false, true, nil)
             }
-            if norm.contains("cmd+") || norm.contains("command+") {
-                return (false, true, nil)
-            }
-            if let code = simpleKeyCode(for: norm) {
+            if !combo.hasModifiers, let code = simpleKeyCode(for: combo.key) {
                 if let src = CGEventSource(stateID: .hidSystemState),
                    let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
                    let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
@@ -637,33 +618,13 @@ final class SafariBridge {
         }
     }
 
-    private func trySilentAXPress(at pt: CGPoint, safariPID: pid_t) -> Bool {
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(pt.x), Float(pt.y), &hit) == .success,
-              var el = hit,
-              AX.pid(el) == safariPID else {
-            return false
-        }
-        for _ in 0..<4 {
-            if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
-                return true
-            }
-            guard let parent = AX.element(el, kAXParentAttribute) else { break }
-            el = parent
-        }
-        return false
-    }
-
-    private func simpleKeyCode(for token: String) -> CGKeyCode? {
+    /// Keys that can be posted straight to Safari; `key` is a `KeyCombo.key` name.
+    private func simpleKeyCode(for key: String) -> CGKeyCode? {
         let map: [String: Int] = [
-            "return": kVK_Return, "enter": kVK_Return,
-            "esc": kVK_Escape, "escape": kVK_Escape,
-            "tab": kVK_Tab, "space": kVK_Space,
-            "delete": kVK_Delete, "backspace": kVK_Delete,
-            "left": kVK_LeftArrow, "right": kVK_RightArrow,
-            "up": kVK_UpArrow, "down": kVK_DownArrow
+            "return": kVK_Return, "esc": kVK_Escape, "tab": kVK_Tab, "space": kVK_Space, "delete": kVK_Delete,
+            "left": kVK_LeftArrow, "right": kVK_RightArrow, "up": kVK_UpArrow, "down": kVK_DownArrow
         ]
-        return map[token].map { CGKeyCode($0) }
+        return map[key].map { CGKeyCode($0) }
     }
 
     // MARK: - Hardcoded Read-Only Collector JS
@@ -713,13 +674,16 @@ final class SafariBridge {
           else if (roleAttr === 'radio') axRole = 'AXRadioButton';
           else if (roleAttr === 'checkbox' || roleAttr === 'switch') axRole = 'AXCheckBox';
 
+          var named = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
           var label = (
-            el.getAttribute('aria-label') ||
-            el.getAttribute('placeholder') ||
-            el.getAttribute('title') ||
+            named ||
             el.innerText ||
             (isPwd ? 'Password' : (el.value || ''))
           ).trim().replace(/\\s+/g, ' ').slice(0, 80);
+          // Text the user typed, or a field's value, is content; a button's value is its name.
+          var isButtonInput = tag === 'INPUT' && (type === 'submit' || type === 'button' || type === 'reset');
+          var fromValue = !named && !isPwd && !isButtonInput &&
+            (el.isContentEditable || tag === 'TEXTAREA' || roleAttr === 'textbox' || (!el.innerText && !!el.value));
 
           if (!label && axRole === 'AXButton') continue;
 
@@ -730,6 +694,7 @@ final class SafariBridge {
             tag: tag,
             axRole: axRole,
             label: label || axRole,
+            fromValue: fromValue && !!label,
             isFile: isFile,
             x: r.left,
             y: r.top,
@@ -739,7 +704,7 @@ final class SafariBridge {
         }
 
         var frames = root.querySelectorAll ? root.querySelectorAll('iframe') : [];
-        for (var f = 0; f < frames.length; f++) {
+        for (var f = 0; f < frames.length && iframes.length < 30; f++) {
           var fr = frames[f].getBoundingClientRect();
           if (fr.width > 20 && fr.height > 20 && fr.bottom > 0 && fr.top < vh) {
             iframes.push({x: fr.left, y: fr.top, w: fr.width, h: fr.height});

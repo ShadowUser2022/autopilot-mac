@@ -3,26 +3,33 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)   // menu-bar only, no Dock icon
+        AX.limitMessagingTimeout()
         AgentModel.shared.start()
     }
     func applicationWillTerminate(_ notification: Notification) {
+        VoiceController.shared.discardRecording()
         WhisperServer.shared.stop()
         Brain.shutdown()
     }
 }
 
+/// `--selftest` is answered here, before SwiftUI: no menu bar, window, permission prompt, hotkey or server.
 @main
+enum Launcher {
+    static func main() {
+        signal(SIGPIPE, SIG_IGN)   // writing to a CLI that already exited must return an error, not kill the app
+        if CommandLine.arguments.contains("--selftest") {
+            AgentModel.emitSelfTestAndExit()
+        }
+        AutopilotApp.main()
+    }
+}
+
 struct AutopilotApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var agent = AgentModel.shared
     @StateObject private var scopeLock = ScopeLock.shared
     @Environment(\.openWindow) private var openWindow
-
-    init() {
-        if CommandLine.arguments.contains("--selftest") {
-            AgentModel.emitSelfTestAndExit()
-        }
-    }
 
     var body: some Scene {
         MenuBarExtra("Autopilot", systemImage: scopeLock.activeScope != nil ? "lock.rectangle.on.rectangle" : Theme.menuBarSymbol) {

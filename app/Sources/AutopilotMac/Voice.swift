@@ -88,6 +88,7 @@ final class WhisperServer {
     private let lock = NSLock()
     private var process: Process?
     private var currentModel = ""
+    private var ready = false          // the port of the current process has answered
     private let port = 18178
     private var exe: String { NSString(string: "~/whisper.cpp/build/bin/whisper-server").expandingTildeInPath }
 
@@ -101,7 +102,7 @@ final class WhisperServer {
     func stop() {
         lock.lock(); defer { lock.unlock() }
         if let p = process, p.isRunning { p.terminate() }
-        process = nil; currentModel = ""
+        process = nil; currentModel = ""; ready = false
     }
 
     private func ensureRunning(model: String) -> Bool {
@@ -109,8 +110,9 @@ final class WhisperServer {
         guard fm.isExecutableFile(atPath: exe), fm.fileExists(atPath: model) else { return false }
         lock.lock()
         if let p = process, p.isRunning, currentModel == model {
+            let isReady = ready
             lock.unlock()
-            return true
+            return isReady || waitUntilReady(p)      // another caller may still be loading it
         }
         if let p = process, p.isRunning { p.terminate() }
         let p = Process()
@@ -122,21 +124,27 @@ final class WhisperServer {
             process = nil; currentModel = ""; lock.unlock()
             return false
         }
-        process = p; currentModel = model
+        process = p; currentModel = model; ready = false
         lock.unlock()
-        // Wait briefly for 127.0.0.1:port to accept connections if just launched
-        for _ in 0..<25 {
-            if !p.isRunning { return false }
-            if let url = URL(string: "http://127.0.0.1:\(port)/") {
-                var req = URLRequest(url: url); req.timeoutInterval = 0.25
-                let s = DispatchSemaphore(value: 0); var up = false
-                URLSession.shared.dataTask(with: req) { _, resp, _ in up = (resp != nil); s.signal() }.resume()
-                _ = s.wait(timeout: .now() + 0.3)
-                if up { return true }
+        return waitUntilReady(p)
+    }
+
+    /// True only once 127.0.0.1:port answers; false if the process exits or nothing answers within ~10 s.
+    private func waitUntilReady(_ p: Process) -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/") else { return false }
+        let deadline = Date().addingTimeInterval(10)
+        while p.isRunning && Date() < deadline {
+            var req = URLRequest(url: url); req.timeoutInterval = 0.25
+            let s = DispatchSemaphore(value: 0); var up = false
+            URLSession.shared.dataTask(with: req) { _, resp, _ in up = (resp != nil); s.signal() }.resume()
+            _ = s.wait(timeout: .now() + 0.3)
+            if up {
+                lock.lock(); if process === p { ready = true }; lock.unlock()
+                return true
             }
             Thread.sleep(forTimeInterval: 0.1)
         }
-        return true
+        return false
     }
 
     func transcribe(wav: URL, prompt: String, model: String) -> String? {
@@ -211,12 +219,17 @@ extension VoiceState {
 final class VoiceController {
     static let shared = VoiceController()
     private var recorder: AVAudioRecorder?
-    private var file: URL?
     private var started: Date?
     private var timeout: DispatchWorkItem?
     private var agent: AgentModel { .shared }
     private var lastHeard = ""
-    private var lastChatContext: (user: String, assistant: String, at: Date)?
+    private var lastChatContext: ChatContext?
+    private struct ChatContext { let user, assistant: String; let at: Date; let fromScreen: Bool }
+    // A result that arrives after Stop, a new command or a new recording is dropped, and its model call is killed.
+    private var generation = 0
+    private var request = CancelToken()
+    /// The token of the request this worker thread is serving.
+    @TaskLocal private static var requestCancel: CancelToken?
     private var lastBrainError: String?
     private var tVoice = 0.0, tUnderstand = 0.0
     private let appCacheLock = NSLock()
@@ -230,8 +243,34 @@ final class VoiceController {
                            "нотатки": "Notes", "заметки": "Notes", "календар": "Calendar", "календарь": "Calendar",
                            "термінал": "Terminal", "терминал": "Terminal", "налаштування": "System Settings", "настройки": "System Settings"]
 
+    private func newRequest() {
+        generation += 1
+        request.cancel()
+        request = CancelToken()
+    }
+
+    /// Runs `work` off the main thread; `done` runs on main only if the request is still the current one.
+    private func background<T>(_ work: @escaping () -> T, then done: @escaping (T) -> Void) {
+        let gen = generation, token = request
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = VoiceController.$requestCancel.withValue(token) { work() }
+            DispatchQueue.main.async { if gen == self.generation { done(result) } }
+        }
+    }
+
+    /// The last exchange, for follow-ups. An answer read off the screen goes to a cloud brain only if screenshots may go there too.
+    private func recentContext(forCloud: Bool) -> ChatContext? {
+        guard let c = lastChatContext, Date().timeIntervalSince(c.at) < 90 else { return nil }
+        if forCloud && c.fromScreen && !agent.screenToCloud { return nil }
+        return c
+    }
+
     /// At launch: warm local whisper-server (and Ollama only when Brain == custom + local Ollama).
     func warmUp() {
+        // recordings left behind by a crash or an earlier version
+        let tmp = FileManager.default.temporaryDirectory
+        for f in (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? []
+        where f.lastPathComponent.hasPrefix("autopilot-voice") && f.pathExtension == "wav" { try? FileManager.default.removeItem(at: f) }
         WhisperServer.shared.warmUp()
         if Brain.isLocalOnly, case .ollama = Brain.customSpec.kind { warmUpOllama() }
     }
@@ -272,14 +311,22 @@ final class VoiceController {
     }
 
     private func makeRecorder() -> AVAudioRecorder? {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("autopilot-voice.wav")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("autopilot-voice-\(UUID().uuidString).wav")
         let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1,
                                        AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
         guard let r = try? AVAudioRecorder(url: url, settings: settings) else { return nil }
         r.isMeteringEnabled = true
-        guard r.record() else { return nil }
-        file = url; started = Date()
+        guard r.record() else { try? FileManager.default.removeItem(at: url); return nil }
+        started = Date()
         return r
+    }
+
+    /// Stops the current recording, if any, and deletes its file. A file already handed to transcription is left alone.
+    func discardRecording() {
+        guard let r = recorder else { return }
+        r.stop()
+        try? FileManager.default.removeItem(at: r.url)
+        recorder = nil
     }
 
     private func startListening(auto: Bool) {
@@ -291,6 +338,7 @@ final class VoiceController {
         if case .step(_, let real) = agent.voice { realStep = real }
         cancelCountdown()
         endDialogue()
+        newRequest()                       // after cancelCountdown: its "answer without looking" must not come back
         if !realStep, agent.voice.isConfirm || agent.voice.isSuggest || agent.voice.isDryStep { pending = agent.voice } else { pending = nil }
         cancelPending()
         guard let r = makeRecorder() else { return say("Could not start the microphone.") }
@@ -300,23 +348,28 @@ final class VoiceController {
     }
 
     func talkUp() {
-        guard (agent.voice == .listening || dialogueRecording), let r = recorder, let url = file else { return }
+        guard (agent.voice == .listening || dialogueRecording), let r = recorder else { return }
+        let url = r.url
         meterTimer?.invalidate(); meterTimer = nil
         let wasDialogue = dialogueRecording
         let isAnswer = (pending != nil)
         dialogueRecording = false; agent.dialogue = false
-        r.stop(); recorder = nil
         let minDur = isAnswer ? 0.25 : 0.45
         if Date().timeIntervalSince(started ?? Date()) < minDur {
+            discardRecording()
             if wasDialogue { pending = nil; return }
             return say("Too short. Speak, then pause.")
         }
+        r.stop(); recorder = nil
         agent.voice = .thinking
-        DispatchQueue.global(qos: .userInitiated).async {
+        background({ () -> (String?, Double) in
+            defer { try? FileManager.default.removeItem(at: url) }
             let t0 = Date()
             let text = self.transcribe(url, isAnswer: isAnswer)
-            let tw = Date().timeIntervalSince(t0)
-            DispatchQueue.main.async { self.tVoice = tw; if self.pending != nil { self.handleAnswer(text) } else { self.handle(text) } }
+            return (text, Date().timeIntervalSince(t0))
+        }) { text, seconds in
+            self.tVoice = seconds
+            if self.pending != nil { self.handleAnswer(text) } else { self.handle(text) }
         }
     }
 
@@ -342,14 +395,14 @@ final class VoiceController {
 
     private func noSpeech() {
         let wasDialogue = dialogueRecording
-        recorder?.stop(); recorder = nil; dialogueRecording = false; agent.dialogue = false
+        discardRecording(); dialogueRecording = false; agent.dialogue = false
         if wasDialogue { pending = nil } else { say("Did not hear anything.", seconds: 2) }
     }
 
     // MARK: dialogue window: after a question appears, listen ~10 s for "yes / no / 1-2-3" without any key
     func voiceChanged(_ v: VoiceState) {
         let isQ = v.isConfirm || v.isSuggest || v.isDryStep
-        if isQ && !wasQuestion && agent.tapMode && agent.dialogueWindow && !agent.stopped {
+        if isQ && !wasQuestion && agent.tapMode && agent.dialogueWindow && agent.inputMode != 2 && !agent.stopped {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.startDialogue() }
         }
         if !isQ && dialogueRecording { endDialogue() }
@@ -358,7 +411,7 @@ final class VoiceController {
 
     private func startDialogue() {
         let v = agent.voice
-        guard v.isConfirm || v.isSuggest || v.isDryStep, recorder == nil, !agent.stopped, authorizedMic(silent: true) else { return }
+        guard agent.inputMode != 2, v.isConfirm || v.isSuggest || v.isDryStep, recorder == nil, !agent.stopped, authorizedMic(silent: true) else { return }
         pending = v
         guard let r = makeRecorder() else { pending = nil; return }
         recorder = r; dialogueRecording = true; agent.dialogue = true; agent.dialogueFraction = 1
@@ -368,7 +421,7 @@ final class VoiceController {
     func endDialogue() {
         guard dialogueRecording else { return }
         meterTimer?.invalidate(); meterTimer = nil
-        recorder?.stop(); recorder = nil
+        discardRecording()
         dialogueRecording = false; agent.dialogue = false; pending = nil
     }
 
@@ -497,11 +550,10 @@ final class VoiceController {
         if secs > 0 && secs <= 8 { fast += ["-ac", "512"] }          // 512 ≈ 10 s of audio; longer clips keep full context
         p.arguments = ["-m", model, "-f", wav.path, "-l", lang, "-nt", "-np"] + fast + [
                        "--prompt", promptText]
-        let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+        // deadline grows with the clip: a long recording on a large model on the CPU is legitimately slow
+        guard let res = try? ProcessRunner.run(p, timeout: max(60, 4 * secs), cancel: Self.requestCancel), !res.timedOut else { return nil }
         // Whisper writes [MUSIC], (silence), [BLANK_AUDIO]... for noise: that is not speech
-        let raw = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "[\\[\\(][^\\]\\)]*[\\]\\)]", with: " ", options: .regularExpression)
+        let raw = String(decoding: res.stdout, as: UTF8.self).replacingOccurrences(of: "[\\[\\(][^\\]\\)]*[\\]\\)]", with: " ", options: .regularExpression)
         return raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
@@ -537,10 +589,7 @@ final class VoiceController {
         var args = ["-onlyin", home]
         for v in (try? FileManager.default.contentsOfDirectory(atPath: "/Volumes")) ?? [] where v != "Macintosh HD" { args += ["-onlyin", "/Volumes/" + v] }
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind"); p.arguments = args + [q]
-        let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if p.isRunning { p.terminate() } }
-        let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+        guard let data = (try? ProcessRunner.run(p, timeout: 5))?.stdout else { return nil }
         let hits = String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init)
             .filter { !$0.contains("/Library/") && !$0.contains("/.") && !$0.contains("node_modules") }
         let key = spoken.count
@@ -590,7 +639,7 @@ final class VoiceController {
     }
     private func appExists(_ name: String) -> Bool { resolveApp(name) != nil }
 
-    enum Outcome { case state(VoiceState), say(String, Double), answer(String), suggest([Suggestion]), maybeScreen(String), agent(String), action(String, () -> Void) }
+    enum Outcome { case state(VoiceState), say(String, Double), answer(String, fromScreen: Bool = false, box: CGRect? = nil), suggest([Suggestion], plan: String? = nil), maybeScreen(String), agent(String), action(String, () -> Void) }
 
     func replyFromCard() {
         guard !agent.stopped else { return }
@@ -645,19 +694,18 @@ final class VoiceController {
                 return
             }
             if ["continue", "resume", "go on", "продолжай", "продовжуй"].contains(lower) {
-                AgentLoop.shared.confirm()
+                AgentLoop.shared.confirmByVoice()
                 return
             }
             AgentLoop.shared.steer(text)
             return
         }
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        background({ () -> (Outcome, Double) in
             let t0 = Date()
             let out = self.resolve(text)
-            let tu = Date().timeIntervalSince(t0)
-            DispatchQueue.main.async { self.tUnderstand = tu; self.deliver(out, text) }
-        }
+            return (out, Date().timeIntervalSince(t0))
+        }) { out, seconds in self.tUnderstand = seconds; self.deliver(out, text) }
     }
 
     private func deliver(_ out: Outcome, _ text: String) {
@@ -665,8 +713,8 @@ final class VoiceController {
         switch out {
         case .state(let s): ask(s)
         case .say(let m, let t): Journal.shared.log(heard: text, action: "no action", target: m, result: "not understood"); say(m, seconds: t)
-        case .answer(let a): Journal.shared.log(heard: text, action: "answer", result: "done" + timing); showAnswer(a)
-        case .suggest(let items): Journal.shared.log(heard: text, action: "suggestions", target: items.map { $0.label }.joined(separator: " | "), result: "shown"); showSuggestions(items)
+        case .answer(let a, let fromScreen, let box): Journal.shared.log(heard: text, action: "answer", result: "done" + timing); showAnswer(a, fromScreen: fromScreen, box: box)
+        case .suggest(let items, let plan): Journal.shared.log(heard: text, action: "suggestions", target: items.map { $0.label }.joined(separator: " | "), result: "shown"); showSuggestions(items, plan: plan)
         case .action(let label, let run): Journal.shared.log(heard: text, action: label, result: "done"); run()
         case .agent(let g): Journal.shared.log(heard: text, action: "do on screen", target: g, result: "started"); AgentLoop.shared.start(goal: g)
         case .maybeScreen(let q):
@@ -681,10 +729,7 @@ final class VoiceController {
     /// Back to "thinking", compute off the main thread, deliver the result.
     private func runAsync(_ text: String, _ work: @escaping (VoiceController) -> Outcome) {
         agent.voice = .thinking
-        DispatchQueue.global(qos: .userInitiated).async {
-            let out = work(self)
-            DispatchQueue.main.async { self.deliver(out, text) }
-        }
+        background({ work(self) }) { self.deliver($0, text) }
     }
 
     /// 1) simple commands by rules (instant)  2) anything else: local model understands the sentence.
@@ -762,7 +807,7 @@ final class VoiceController {
             return .say("No safe file found to move to Trash for \"\(target)\".", 4)
         default:
             if !r.reply.isEmpty {
-                return .answer(r.reply + tag(r.who, Brain.isCloud ? "cloud chat" : "chat"))
+                return .answer(r.reply + tag(r.who, Brain.isCloud ? "cloud chat" : "chat"), fromScreen: r.fromScreen)
             }
             return chatAnswer(text)
         }
@@ -771,20 +816,25 @@ final class VoiceController {
     /// Anything that is not an action: the command model simply ANSWERS in text. It can talk, it cannot do anything.
     func chatAnswer(_ text: String) -> Outcome {
         let model = SharedConfig.read()["task_model"] as? String ?? "llama3.1:8b-instruct-q8_0"
-        let prev = (lastChatContext.flatMap { Date().timeIntervalSince($0.at) < 90 ? "\nRecent exchange: User asked \"\($0.user)\" and you answered \"\($0.assistant.prefix(180))\"." : nil }) ?? ""
-        let prompt = """
-        You are Autopilot, a small voice assistant that lives on the user's Mac. What you can DO: open, hide or quit apps, open websites in the browser, open folders and disks, show a file in Finder, run the user's saved tasks, look at the screen and answer, suggest next steps.
-        If the user asks for something Autopilot cannot do directly (delete, send, type, install, change settings, resize windows...), do NOT just say you cannot: give the exact shortcut or menu path in one sentence and say that Autopilot can also try it by clicking step by step if they say so. Never pretend you did it.
-        Otherwise just answer the question helpfully. At most 3 short sentences, in English. Speech recognition may contain small mistakes.\(prev)
-        User: \(text)
-        """
-        let cloud: String? = Brain.isCloud ? Brain.ask(prompt, json: false).0 : nil
+        let cloudContext = recentContext(forCloud: true), localContext = recentContext(forCloud: false)
+        func prompt(_ context: ChatContext?) -> String {
+            let prev = context.map { "\nRecent exchange: User asked \"\($0.user)\" and you answered \"\($0.assistant.prefix(180))\"." } ?? ""
+            return """
+            You are Autopilot, a small voice assistant that lives on the user's Mac. What you can DO: open, hide or quit apps, open websites in the browser, open folders and disks, show a file in Finder, run the user's saved tasks, look at the screen and answer, suggest next steps.
+            If the user asks for something Autopilot cannot do directly (delete, send, type, install, change settings, resize windows...), do NOT just say you cannot: give the exact shortcut or menu path in one sentence and say that Autopilot can also try it by clicking step by step if they say so. Never pretend you did it.
+            Otherwise just answer the question helpfully. At most 3 short sentences, in English. Speech recognition may contain small mistakes.\(prev)
+            User: \(text)
+            """
+        }
+        let cloud: String? = Brain.isCloud ? Brain.ask(prompt(cloudContext), json: false, cancel: Self.requestCancel).0 : nil
         let who = cloud != nil ? Brain.cloudName : model
-        guard let a = cloud ?? ollamaChat(model: model, content: prompt, json: false, timeout: 120, keepAlive: "10m"),
+        guard let a = cloud ?? ollamaChat(model: model, content: prompt(localContext), json: false, timeout: 120, keepAlive: "10m"),
               !a.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .say("I can open or quit apps, open folders and files, run your tasks, and look at your screen.", 5)
         }
-        return .answer(a.trimmingCharacters(in: .whitespacesAndNewlines) + tag(who, cloud != nil ? "cloud chat" : "chat"))
+        // an answer built on a screen answer is screen content too
+        let fromScreen = (cloud != nil ? cloudContext : localContext)?.fromScreen == true
+        return .answer(a.trimmingCharacters(in: .whitespacesAndNewlines) + tag(who, cloud != nil ? "cloud chat" : "chat"), fromScreen: fromScreen)
     }
 
     /// "quit Final Cut", "close FCP", "закрий Safari" -> a RUNNING app to quit politely.
@@ -875,6 +925,16 @@ final class VoiceController {
         }
     }
 
+    private func scrollOutcome(_ label: String, at point: CGPoint?, dy: Double, app: String) -> Outcome {
+        .action(label) { [weak self] in
+            guard AgentModel.shared.executionMode != .dryRun else {
+                self?.say("Dry-run: would \(label). Switch Mode to do it.", seconds: 4)
+                return
+            }
+            ActionRunner.scroll(at: point, dx: 0, dy: dy, app: app) { _ in }
+        }
+    }
+
     private func ruleResolve(_ text: String) -> Outcome? {
         let lower = text.lowercased()
         if ["what's on my screen", "what is on my screen", "look at my screen", "can you see my screen", "see my screen", "read my screen", "what do you see", "what is open on my screen", "що на екрані", "что на экране", "подивись на екран", "посмотри на экран"].contains(where: { lower.contains($0) }) {
@@ -887,17 +947,17 @@ final class VoiceController {
             if let s = ScopeLock.shared.current {
                 guard ScopeLock.shared.isTargetAlive(s) else { return .say("Locked target “\(s.shortTitle)” is not visible.", 4) }
                 let pt = ScopeLock.shared.liveWindowBounds(for: s).map { CGPoint(x: $0.midX, y: $0.midY) }
-                return .action("scroll down") { ActionRunner.scroll(at: pt, dx: 0, dy: -360, app: s.bundleID) { _ in } }
+                return scrollOutcome("scroll down", at: pt, dy: -360, app: s.bundleID)
             }
-            return .action("scroll down") { ActionRunner.scroll(at: nil, dx: 0, dy: -360, app: "") { _ in } }
+            return scrollOutcome("scroll down", at: nil, dy: -360, app: "")
         }
         if lower == "scroll up" || lower == "scroll up please" {
             if let s = ScopeLock.shared.current {
                 guard ScopeLock.shared.isTargetAlive(s) else { return .say("Locked target “\(s.shortTitle)” is not visible.", 4) }
                 let pt = ScopeLock.shared.liveWindowBounds(for: s).map { CGPoint(x: $0.midX, y: $0.midY) }
-                return .action("scroll up") { ActionRunner.scroll(at: pt, dx: 0, dy: 360, app: s.bundleID) { _ in } }
+                return scrollOutcome("scroll up", at: pt, dy: 360, app: s.bundleID)
             }
-            return .action("scroll up") { ActionRunner.scroll(at: nil, dx: 0, dy: 360, app: "") { _ in } }
+            return scrollOutcome("scroll up", at: nil, dy: 360, app: "")
         }
         if let (k, rest) = parseWindow(text) { return windowTarget(k, rest) }
         if let h = parseHide(text) { return hideTarget(h) }
@@ -940,20 +1000,25 @@ final class VoiceController {
         req.httpMethod = "POST"; req.timeoutInterval = timeout
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         req.setValue("application/json", forHTTPHeaderField: "content-type")
+        if Self.requestCancel?.isCancelled == true { return nil }
         let sem = DispatchSemaphore(value: 0); var reply: String?
-        URLSession.shared.dataTask(with: req) { d, _, _ in
+        let task = URLSession.shared.dataTask(with: req) { d, _, _ in
             if let d = d, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                let m = j["message"] as? [String: Any] { reply = m["content"] as? String }
             sem.signal()
-        }.resume()
+        }
+        Self.requestCancel?.onCancel { task.cancel() }
+        task.resume()
         sem.wait()
         return reply
     }
 
-    private func route(_ text: String, _ tasks: [String]) -> (intent: String, target: String, question: String, reply: String, who: String)? {
+    private func route(_ text: String, _ tasks: [String]) -> (intent: String, target: String, question: String, reply: String, who: String, fromScreen: Bool)? {
         let model = SharedConfig.read()["task_model"] as? String ?? "llama3.1:8b-instruct-q8_0"
-        let prev = (lastChatContext.flatMap { Date().timeIntervalSince($0.at) < 90 ? "\nRecent context (if user says 'yes', 'open it', etc.): User previously said \"\($0.user)\" and Autopilot answered \"\($0.assistant.prefix(180))\"." : nil }) ?? ""
-        let prompt = """
+        let cloudContext = recentContext(forCloud: true), localContext = recentContext(forCloud: false)
+        func prompt(_ context: ChatContext?) -> String {
+        let prev = context.map { "\nRecent context (if user says 'yes', 'open it', etc.): User previously said \"\($0.user)\" and Autopilot answered \"\($0.assistant.prefix(180))\"." } ?? ""
+        return """
         You are the brain of a Mac voice assistant. Decide what the user wants.
         Intents:
         - quit_app: quit / close a running application (target = app name)
@@ -977,35 +1042,37 @@ final class VoiceController {
         User said (English; speech recognition may contain small mistakes): "\(text)"
         Reply with JSON only: {"intent": "...", "target": "...", "question": "...", "reply": "..."}
         """
+        }
         // local model first; if Ollama is down and a cloud brain is chosen, the cloud brain understands the sentence instead
         // Claude / Antigravity subscription chosen: it understands the sentence (no Ollama needed). Otherwise local first.
         // "Send screenshots to Claude" is ON: the command goes with a screenshot (kept in memory, shown on the card) and the names of running apps,
         // so Claude can fix misheard names ("Kilogram" -> Telegram) and understand "this chat". OFF: text only, as before.
         var reply: String? = nil
         var who = model
+        var fromScreen = false      // the reply saw the screen, or an earlier answer that did
         lastBrainError = nil
         if agent.screenToCloud, CGPreflightScreenCaptureAccess(), let shot = captureScreen().0 {
             let apps = ScopeLock.shared.current.map { $0.appName }
                 ?? NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap { $0.localizedName }.joined(separator: ", ")
-            let withShot = prompt + "\nAn image of the user's screen is attached: use it for context (what is open, which chat or button \"this\" means) and to correct misheard app names. Running apps: \(apps)."
-            let res = Brain.askWithImage(withShot, jpeg: shot, json: true)
+            let withShot = prompt(cloudContext) + "\nAn image of the user's screen is attached: use it for context (what is open, which chat or button \"this\" means) and to correct misheard app names. Running apps: \(apps)."
+            let res = Brain.askWithImage(withShot, jpeg: shot, json: true, cancel: Self.requestCancel)
             reply = res.0; lastBrainError = res.1
-            if reply != nil { who = Brain.cloudName }
+            if reply != nil { who = Brain.cloudName; fromScreen = true }
         }
         if reply == nil && Brain.isCloud {
-            let res = Brain.ask(prompt, json: true, effortOverride: "low")
+            let res = Brain.ask(prompt(cloudContext), json: true, effortOverride: "low", cancel: Self.requestCancel)
             reply = res.0; lastBrainError = res.1
-            if reply != nil { who = Brain.cloudName }
+            if reply != nil { who = Brain.cloudName; fromScreen = cloudContext?.fromScreen == true }
         }
         if reply == nil {
-            reply = ollamaChat(model: model, content: prompt, json: true, timeout: 120, keepAlive: "10m")
-            who = model
+            reply = ollamaChat(model: model, content: prompt(localContext), json: true, timeout: 120, keepAlive: "10m")
+            who = model; fromScreen = localContext?.fromScreen == true
         }
         guard let r = reply,
               let d = r.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let intent = j["intent"] as? String else { return nil }
         let replyText = (j["reply"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (intent, (j["target"] as? String) ?? "", (j["question"] as? String) ?? "", replyText, who)
+        return (intent, (j["target"] as? String) ?? "", (j["question"] as? String) ?? "", replyText, who, fromScreen)
     }
 
     // MARK: look at the screen: answer a question, or suggest next actions
@@ -1026,12 +1093,9 @@ final class VoiceController {
             }
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("autopilot-screen.jpg").path
             let cap = Process(); cap.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture"); cap.arguments = captureArgs + [tmp]
-            cap.standardOutput = FileHandle.nullDevice; cap.standardError = FileHandle.nullDevice
             let rs = Process(); rs.executableURL = URL(fileURLWithPath: "/usr/bin/sips"); rs.arguments = ["-Z", "1280", tmp]
-            rs.standardOutput = FileHandle.nullDevice; rs.standardError = FileHandle.nullDevice
-            guard (try? cap.run()) != nil else { return (nil, .say("Could not take a screenshot.", 4)) }
-            cap.waitUntilExit()
-            try? rs.run(); rs.waitUntilExit()
+            guard (try? ProcessRunner.run(cap, timeout: 10)) != nil else { return (nil, .say("Could not take a screenshot.", 4)) }
+            _ = try? ProcessRunner.run(rs, timeout: 10)
             data = try? Data(contentsOf: URL(fileURLWithPath: tmp))
             try? FileManager.default.removeItem(atPath: tmp)
         }
@@ -1047,18 +1111,14 @@ final class VoiceController {
 
     /// Screen model call: local Ollama by default; cloud only when cloud screenshots are ON.
     private func visionChat(_ prompt: String, _ image: Data, json: Bool) -> (String?, String) {
-        if agent.screenToCloud { return (Brain.askWithImage(prompt, jpeg: image, json: json).0, Brain.cloudName) }
+        if agent.screenToCloud { return (Brain.askWithImage(prompt, jpeg: image, json: json, cancel: Self.requestCancel).0, Brain.cloudName) }
         return (ollamaChat(model: screenModel, content: prompt, images: [image.base64EncodedString()], json: json, timeout: 600, keepAlive: "3m"), screenModel)
     }
-
-    /// Box the model pointed at, as fractions of the screenshot (0...1). Drawn on screen when the answer appears.
-    private var pendingBox: CGRect?
-    private var planGoalText: String?        // set when the suggestions are a multi-step PLAN (shown in the centre window)
 
     func askScreen(_ question: String) -> Outcome {
         let (img, err) = captureScreen()
         guard let image = img else { return err! }
-        pendingBox = nil
+        var box: CGRect?     // what the model pointed at, as fractions of the screenshot (0...1): drawn when the answer appears
         let rep = NSBitmapImageRep(data: image)
         let w = Double(rep?.pixelsWide ?? 1280), h = Double(rep?.pixelsHigh ?? 800)
         let prompt = """
@@ -1083,10 +1143,10 @@ final class VoiceController {
                 let fx: (Double) -> Double = { norm ? $0 / 1000 : $0 / w }, fy: (Double) -> Double = { norm ? $0 / 1000 : $0 / h }
                 let r = CGRect(x: fx(min(v[0], v[2])), y: fy(min(v[1], v[3])), width: fx(abs(v[2] - v[0])), height: fy(abs(v[3] - v[1])))
                 if r.width > 0.01, r.height > 0.01, r.width <= 1, r.height <= 1, r.minX >= -0.02, r.minY >= -0.02, r.maxX <= 1.02, r.maxY <= 1.02,
-                   r.width * r.height < 0.6 { pendingBox = r }
+                   r.width * r.height < 0.6 { box = r }
             }
         }
-        return .answer(a.trimmingCharacters(in: .whitespacesAndNewlines) + tag(who, agent.screenToCloud ? "cloud screen" : "screen"))
+        return .answer(a.trimmingCharacters(in: .whitespacesAndNewlines) + tag(who, agent.screenToCloud ? "cloud screen" : "screen"), fromScreen: true, box: box)
     }
 
     /// Real actions this app can do right now (apps that are running, common folders and disks, recent files, saved tasks).
@@ -1128,7 +1188,14 @@ final class VoiceController {
         guard let image = img else { return err! }
         let cands = candidateActions(tasks)
         guard !cands.isEmpty else { return .say("Nothing to suggest yet.", 3) }
-        let list = cands.enumerated().map { "\($0.offset + 1). \($0.element.label)" }.joined(separator: "\n")
+        // File names stay on this Mac: a cloud brain sees "Show recent file 1" (same numbering; the card shows the real name).
+        let hideFiles = !Brain.isLocalOnly
+        var files = 0
+        let list = cands.enumerated().map { i, c -> String in
+            var label = c.label
+            if hideFiles && c.intent == "select_file" { files += 1; label = "Show recent file \(files) in Finder" }
+            return "\(i + 1). \(label)"
+        }.joined(separator: "\n")
         let prompt = """
         This is a screenshot of the user's Mac screen. Choose up to 3 of the actions below that would be most useful for the user next, given what is on screen. Most useful first.
         Actions:
@@ -1158,7 +1225,7 @@ final class VoiceController {
         Goal (English, Russian or Ukrainian; speech recognition may contain mistakes): "\(goal)"
         Reply with JSON only: {"steps":[{"label":"short phrase, max 6 words","intent":"...","target":"..."}],"needs_user":"what the user must do themselves, or empty"}
         """
-        let reply: String? = Brain.isCloud ? Brain.ask(prompt, json: true).0 : ollamaChat(model: model, content: prompt, json: true, timeout: 120, keepAlive: "10m")
+        let reply: String? = Brain.isCloud ? Brain.ask(prompt, json: true, cancel: Self.requestCancel).0 : ollamaChat(model: model, content: prompt, json: true, timeout: 120, keepAlive: "10m")
         guard let r = reply,
               let d = r.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let list = j["steps"] as? [[String: Any]] else { return chatAnswer(goal) }
@@ -1194,12 +1261,11 @@ final class VoiceController {
         if let n = j["needs_user"] as? String, !n.isEmpty { note += (note.isEmpty ? "" : "  ") + "You do yourself: " + n }
         if !skipped.isEmpty { note += (note.isEmpty ? "" : "  ") + "Skipped (not available): " + skipped.joined(separator: ", ") }
         out[0].note = note
-        planGoalText = goal
-        return .suggest(out)
+        return .suggest(out, plan: goal)
     }
 
-    private func showSuggestions(_ items: [Suggestion]) {
-        agent.planGoal = planGoalText; planGoalText = nil
+    private func showSuggestions(_ items: [Suggestion], plan: String?) {
+        agent.planGoal = plan      // set when the suggestions are a multi-step PLAN (shown in the centre window)
         agent.voice = .suggest(items)
         let w = DispatchWorkItem { [weak self] in if case .suggest = self?.agent.voice { self?.agent.voice = .idle } }
         timeout = w; DispatchQueue.main.asyncAfter(deadline: .now() + 45, execute: w)
@@ -1344,10 +1410,10 @@ final class VoiceController {
         return true
     }
 
-    private func showAnswer(_ a: String) {
-        lastChatContext = (user: lastHeard, assistant: a, at: Date())
+    private func showAnswer(_ a: String, fromScreen: Bool, box: CGRect?) {
+        lastChatContext = ChatContext(user: lastHeard, assistant: a, at: Date(), fromScreen: fromScreen)
         agent.voice = .answer(a)
-        if let b = pendingBox { agent.highlight(b); pendingBox = nil }
+        if let b = box { agent.highlight(b) }
         let w = DispatchWorkItem { [weak self] in if case .answer = self?.agent.voice { self?.agent.voice = .idle } }
         timeout = w; DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: w)
     }
@@ -1378,10 +1444,7 @@ final class VoiceController {
         let nameQuery = variants.map { "kMDItemFSName == '\($0)'cd" }.joined(separator: " || ")
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
         p.arguments = ["-onlyin", home, "kMDItemContentType == 'public.folder' && (\(nameQuery))"]
-        let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 4) { if p.isRunning { p.terminate() } }
-        let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+        guard let data = (try? ProcessRunner.run(p, timeout: 4))?.stdout else { return nil }
         let hits = String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init)
             .filter { !$0.contains("/Library/") && !$0.contains("/.") && !$0.contains("node_modules") }
         return hits.min { $0.split(separator: "/").count < $1.split(separator: "/").count }   // shallowest wins
@@ -1498,10 +1561,10 @@ final class VoiceController {
     }
 
     /// Used by Stop: drop recording / pending question at once.
-    func cancelAll() { meterTimer?.invalidate(); meterTimer = nil; dialogueRecording = false; agent.dialogue = false; countdownTimer?.invalidate(); countdownTimer = nil; countdownAction = nil; countdownCancel = nil; pending = nil; cancelPending(); TaskRunner.shared.cancelAll(); agent.voice = .idle }
+    func cancelAll() { newRequest(); meterTimer?.invalidate(); meterTimer = nil; dialogueRecording = false; agent.dialogue = false; countdownTimer?.invalidate(); countdownTimer = nil; countdownAction = nil; countdownCancel = nil; pending = nil; cancelPending(); TaskRunner.shared.cancelAll(); agent.voice = .idle }
 
     private func cancelPending() {
-        timeout?.cancel(); recorder?.stop(); recorder = nil
+        timeout?.cancel(); discardRecording()
     }
 
     func say(_ m: String, seconds: Double = 3, restore: VoiceState) {

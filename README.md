@@ -11,6 +11,19 @@
 - 🟡 **Human Priority (`UserYieldMonitor`):** In `SkyDive Flow` mode, moving your real mouse or trackpad immediately pauses the agent; speak or type mid-task to steer it live.
 - 🔴 **Deterministic Swift Safety Gate (`Guard.swift`):** Defaults to `Dry-run`; `Esc×2` / `⌥ Esc` instant killswitch; `Touch ID` required on risky actions (`delete`, `send`, `publish`, `trash`); passwords and payments blocked in code.
 
+## Prerequisites
+
+The app builds without these, but voice and the default (local) brain do not work until they are installed.
+
+- **Xcode Command Line Tools** (`xcode-select --install`) and `python3` for the MCP bridge.
+- **Voice:** [whisper.cpp](https://github.com/ggml-org/whisper.cpp) built in `~/whisper.cpp` with the `small` model (needs `brew install cmake`):
+  ```bash
+  git clone https://github.com/ggml-org/whisper.cpp ~/whisper.cpp
+  cd ~/whisper.cpp && cmake -B build && cmake --build build -j --config Release
+  sh ./models/download-ggml-model.sh small
+  ```
+- **Default local brain:** [Ollama](https://ollama.com) (`brew install ollama`) with `ollama pull llama3.1:8b-instruct-q8_0` (commands) and `ollama pull qwen2.5vl:3b` (screen questions). Not needed if you pick Claude, Antigravity or a Custom API in **Settings > Models**.
+
 ## 1-Minute Quick Start (macOS 13+)
 
 ```bash
@@ -28,7 +41,7 @@ chmod +x scripts/install.sh
 <summary>🏗️ Architecture & Context-Isolated Antigravity Flow</summary>
 
 1. **Main Chat Stays Clean:** Antigravity delegates desktop work to a disposable `flash` subagent (or calls `autopilot_run_task(goal, context, app)`), keeping raw Accessibility trees and screenshots out of your main conversation.
-2. **Loopback Bridge (`127.0.0.1:8765`):** `scripts/autopilot_mcp.py` speaks newline-delimited JSON over loopback to `ControlServer.swift` and auto-launches `Autopilot.app` via `open -g` if needed.
+2. **Loopback Bridge (`127.0.0.1:8765`):** `scripts/autopilot_mcp.py` speaks newline-delimited JSON over loopback (authenticated with a per-launch token file, mode 0600) to `ControlServer.swift` and auto-launches `Autopilot.app` via `open -g` if needed.
 3. **Hybrid Grounding (`Agent.swift`):** Bounded `2.5 s` / `650`-node Accessibility + open `AXMenu` traversal, merged with on-device Apple Vision OCR and in-memory `ScreenCaptureKit` Set-of-Marks (`[1..N]` cyan boxes).
 4. **Full Hands (`ActionRunner.swift`):** `click`, `double_click`, `right_click`, `hover`, `drag`, `scroll`, Unicode `type`, and `key` combos tagged with `syntheticTag` (`0x4150_4D43`) so `UserYieldMonitor` never confuses agent moves with your hand.
 
@@ -59,6 +72,10 @@ Configure in **Settings > Models** (`Claude`, `Antigravity`, or `Custom`) and ve
 - **Custom CLI subscription:** `cli: codex exec --skip-git-repo-check`
 
 API keys are stored only in **macOS Keychain** (`KeychainStore.swift`) or `env:VAR_NAME`, never in `settings.json` or git.
+
+- A Keychain key is tied to the server it was saved for (scheme, host, port). A key saved by an earlier version is used only after you press **Use saved key** in Settings.
+- Remote servers must use `https://`; plain `http://` works only for `127.0.0.1` / `localhost`.
+- A `cli:` command runs only after you press **Allow** for it in Settings.
 
 </details>
 

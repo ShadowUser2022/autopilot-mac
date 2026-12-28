@@ -11,6 +11,19 @@
 - 🟡 **Пріоритет людини (`UserYieldMonitor`):** У режимі `SkyDive Flow` достатньо поворухнути реальною мишею чи трекпадом — агент миттєво стає на паузу; під час роботи його можна коригувати голосом або текстом.
 - 🔴 **Детермінований захист у Swift (`Guard.swift`):** Старт за замовчуванням у `Dry-run`; миттєвий стоп `Esc×2` / `⌥ Esc`; обов'язковий `Touch ID` для небезпечних дій (`delete`, `send`, `publish`, `trash`); паролі й оплати заблоковані в коді.
 
+## Що потрібно встановити
+
+Додаток збирається і без цього, але голос і стандартний (локальний) мозок не працюють, доки це не встановлено.
+
+- **Xcode Command Line Tools** (`xcode-select --install`) та `python3` для MCP-моста.
+- **Голос:** [whisper.cpp](https://github.com/ggml-org/whisper.cpp), зібраний у `~/whisper.cpp`, з моделлю `small` (потрібен `brew install cmake`):
+  ```bash
+  git clone https://github.com/ggml-org/whisper.cpp ~/whisper.cpp
+  cd ~/whisper.cpp && cmake -B build && cmake --build build -j --config Release
+  sh ./models/download-ggml-model.sh small
+  ```
+- **Стандартний локальний мозок:** [Ollama](https://ollama.com) (`brew install ollama`) та `ollama pull llama3.1:8b-instruct-q8_0` (команди) і `ollama pull qwen2.5vl:3b` (питання про екран). Не потрібно, якщо в **Settings > Models** обрано Claude, Antigravity або Custom API.
+
 ## Швидкий старт за 1 хвилину (macOS 13+)
 
 ```bash
@@ -28,7 +41,7 @@ chmod +x scripts/install.sh
 <summary>🏗️ Архітектура та ізольований контекст для Antigravity</summary>
 
 1. **Чистий головний чат:** Antigravity передає десктоп-задачу одноразовому `flash`-субагенту (або викликає `autopilot_run_task(goal, context, app)`), не засмічуючи головний тред деревами кнопок і скріншотами.
-2. **Локальний міст (`127.0.0.1:8765`):** `scripts/autopilot_mcp.py` спілкується через loopback JSON із `ControlServer.swift` і сам запускає `Autopilot.app` (`open -g`), якщо додаток ще не відкритий.
+2. **Локальний міст (`127.0.0.1:8765`):** `scripts/autopilot_mcp.py` спілкується через loopback JSON (з токеном, який новий при кожному запуску, файл 0600) із `ControlServer.swift` і сам запускає `Autopilot.app` (`open -g`), якщо додаток ще не відкритий.
 3. **Гібридний зір (`Agent.swift`):** Обмежений за часом (`2.5 с` / `650` вузлів) обхід Accessibility + відкритих `AXMenu` поєднується з локальним Apple Vision OCR та Set-of-Marks (`[1..N]` рамки в оперативній пам'яті через `ScreenCaptureKit`).
 4. **Повні руки (`ActionRunner.swift`):** `click`, `double_click`, `right_click`, `hover`, `drag`, `scroll`, Unicode `type` і клавішні комбінації з міткою `syntheticTag` (`0x4150_4D43`), щоб `UserYieldMonitor` не плутав рухи агента з твоєю рукою.
 
@@ -59,6 +72,10 @@ chmod +x scripts/install.sh
 - **Сторонній CLI за підпискою:** `cli: codex exec --skip-git-repo-check`
 
 API-ключі зберігаються виключно в **macOS Keychain** (`KeychainStore.swift`) або `env:VAR_NAME` — ніколи в `settings.json` чи git.
+
+- Ключ у Keychain прив'язаний до сервера, для якого його збережено (схема, хост, порт). Ключ зі старішої версії використовується лише після кнопки **Use saved key** у Settings.
+- Віддалені сервери мають бути `https://`; звичайний `http://` працює тільки для `127.0.0.1` / `localhost`.
+- Команда `cli:` запускається лише після кнопки **Allow** для неї в Settings.
 
 </details>
 

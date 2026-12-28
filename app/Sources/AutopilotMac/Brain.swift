@@ -1,6 +1,32 @@
 import AppKit
 import Foundation
 
+/// Thread-safe one-shot cancel flag for work that runs off the main thread; in-flight model calls add a kill hook.
+final class CancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var hooks: [() -> Void] = []
+
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return done }
+
+    /// Runs `hook` on cancel, or right away if that already happened.
+    func onCancel(_ hook: @escaping () -> Void) {
+        lock.lock()
+        if !done { hooks.append(hook); lock.unlock(); return }
+        lock.unlock()
+        hook()
+    }
+
+    func cancel() {
+        lock.lock()
+        done = true
+        let run = hooks
+        hooks = []
+        lock.unlock()
+        run.forEach { $0() }
+    }
+}
+
 /// Pluggable "smarter brain" for hard multi-step goals. Local (Ollama) stays the default and never leaves this Mac.
 /// A CLI brain only RETURNS TEXT (no tools, no files, no session saved); Autopilot itself does every click, after your Enter.
 enum Brain {
@@ -60,16 +86,8 @@ enum Brain {
             p.executableURL = URL(fileURLWithPath: exe)
             p.arguments = ["models"]
             p.currentDirectoryURL = FileManager.default.temporaryDirectory
-            let out = Pipe()
-            p.standardInput = FileHandle.nullDevice
-            p.standardOutput = out
-            p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { return [] }
-            let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: killer)
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit(); killer.cancel()
-            let raw = String(data: data, encoding: .utf8) ?? ""
+            guard let res = try? ProcessRunner.run(p, timeout: 10) else { return [] }
+            let raw = String(data: res.stdout, encoding: .utf8) ?? ""
             var list: [(id: String, name: String)] = []
             for rawLine in raw.components(separatedBy: .newlines) {
                 let line = rawLine.components(separatedBy: "\r").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -190,9 +208,10 @@ enum Brain {
     }
 
     /// Screenshot + question to the active brain slot.
-    static func askWithImage(_ prompt: String, jpeg: Data, json: Bool, timeout: TimeInterval = 120) -> (String?, String?) {
+    static func askWithImage(_ prompt: String, jpeg: Data, json: Bool, timeout: TimeInterval = 120, cancel: CancelToken? = nil) -> (String?, String?) {
+        if cancel?.isCancelled == true { return (nil, "Cancelled.") }
         if current == "custom" {
-            return CustomBrainProvider(spec: customSpec).askWithImage(prompt: prompt, jpeg: jpeg, json: json, timeout: timeout)
+            return CustomBrainProvider(spec: customSpec).askWithImage(prompt: prompt, jpeg: jpeg, json: json, timeout: timeout, cancel: cancel)
         }
         if current == "agy" {
             guard let exe = agyPath() else { return (nil, "Antigravity CLI not found.") }
@@ -209,26 +228,13 @@ enum Brain {
             args += ["-p", "Inspect the screenshot image file at \(shotFile.path) using view_file, then answer.\n" + prompt + suffix]
             p.arguments = args
             p.currentDirectoryURL = shotDir
-            let out = Pipe(), err = Pipe()
-            p.standardInput = FileHandle.nullDevice; p.standardOutput = out; p.standardError = err
-            do {
-                procLock.lock(); activeProcess = p; procLock.unlock()
-                try p.run()
-            } catch {
-                procLock.lock(); if activeProcess === p { activeProcess = nil }; procLock.unlock()
-                return (nil, "Could not start Antigravity CLI.")
-            }
-            let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-            var errData = Data()
-            let errGroup = DispatchGroup(); errGroup.enter()
-            DispatchQueue.global(qos: .utility).async { errData = err.fileHandleForReading.readDataToEndOfFile(); errGroup.leave() }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            errGroup.wait(); p.waitUntilExit(); killer.cancel()
-            procLock.lock(); if activeProcess === p { activeProcess = nil }; procLock.unlock()
-            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if p.terminationStatus != 0 || text.isEmpty {
-                let e = (String(data: errData, encoding: .utf8) ?? "") + text
+            registerActiveProcess(p)
+            defer { clearActiveProcess(p) }
+            guard let res = try? ProcessRunner.run(p, timeout: timeout, cancel: cancel) else { return (nil, "Could not start Antigravity CLI.") }
+            if res.timedOut { return (nil, "Antigravity CLI timed out.") }
+            let text = String(data: res.stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if res.status != 0 || text.isEmpty {
+                let e = (String(data: res.stderr, encoding: .utf8) ?? "") + text
                 if e.lowercased().contains("auth") || e.lowercased().contains("login") { return (nil, "Antigravity CLI is signed out. Run agy login in Terminal.") }
                 return (nil, "Antigravity CLI did not answer.")
             }
@@ -245,23 +251,11 @@ enum Brain {
         p.arguments = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--no-session-persistence",
                        "--model", SharedConfig.read()["claude_model"] as? String ?? "haiku", "--setting-sources", ""]
         p.currentDirectoryURL = FileManager.default.temporaryDirectory
-        let inp = Pipe(), out = Pipe(), err = Pipe()
-        p.standardInput = inp; p.standardOutput = out; p.standardError = err
-        do {
-            procLock.lock(); activeProcess = p; procLock.unlock()
-            try p.run()
-        } catch {
-            procLock.lock(); if activeProcess === p { activeProcess = nil }; procLock.unlock()
-            return (nil, "Could not start Claude CLI.")
-        }
-        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-        let errGroup = DispatchGroup(); errGroup.enter()
-        DispatchQueue.global(qos: .utility).async { _ = err.fileHandleForReading.readDataToEndOfFile(); errGroup.leave() }
-        inp.fileHandleForWriting.write(line); try? inp.fileHandleForWriting.close()
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        errGroup.wait(); p.waitUntilExit(); killer.cancel()
-        procLock.lock(); if activeProcess === p { activeProcess = nil }; procLock.unlock()
+        registerActiveProcess(p)
+        defer { clearActiveProcess(p) }
+        guard let res = try? ProcessRunner.run(p, input: line, timeout: timeout, cancel: cancel) else { return (nil, "Could not start Claude CLI.") }
+        if res.timedOut { return (nil, "Claude CLI timed out.") }
+        let data = res.stdout
         var result: String?
         for l in (String(data: data, encoding: .utf8) ?? "").split(separator: "\n") {
             if let d = l.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], j["type"] as? String == "result" { result = j["result"] as? String }
@@ -286,9 +280,10 @@ enum Brain {
     }
 
     /// Returns (text, error). Blocking: call off the main thread.
-    static func ask(_ prompt: String, json: Bool = true, timeout: TimeInterval = 90, effortOverride: String? = nil) -> (String?, String?) {
+    static func ask(_ prompt: String, json: Bool = true, timeout: TimeInterval = 90, effortOverride: String? = nil, cancel: CancelToken? = nil) -> (String?, String?) {
+        if cancel?.isCancelled == true { return (nil, "Cancelled.") }
         if current == "custom" {
-            return CustomBrainProvider(spec: customSpec).ask(prompt: prompt, json: json, timeout: timeout, effort: effortOverride)
+            return CustomBrainProvider(spec: customSpec).ask(prompt: prompt, json: json, timeout: timeout, effort: effortOverride, cancel: cancel)
         }
         let useAgy = current == "agy"
         guard let exe = useAgy ? agyPath() : claudePath() else { return (nil, "\(cloudName) CLI not found. Install it, or switch Brain to Custom in Settings > Models.") }
@@ -309,27 +304,14 @@ enum Brain {
                            "--system-prompt", json ? "You only answer with the JSON the user asks for. No explanations." : "You are a helpful assistant. Answer in plain text only: no JSON, no code blocks, no markdown fences.", "--setting-sources", ""]
         }
         p.currentDirectoryURL = FileManager.default.temporaryDirectory      // never read a project folder
-        let out = Pipe(), err = Pipe()
-        p.standardInput = FileHandle.nullDevice              // otherwise the CLI waits ~3 s for stdin
-        p.standardOutput = out; p.standardError = err
-        do {
-            procLock.lock(); activeProcess = p; procLock.unlock()
-            try p.run()
-        } catch {
-            procLock.lock(); if activeProcess === p { activeProcess = nil }; procLock.unlock()
-            return (nil, "Could not start \(cloudName) CLI.")
-        }
-        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-        var errData = Data()
-        let errGroup = DispatchGroup(); errGroup.enter()
-        DispatchQueue.global(qos: .utility).async { errData = err.fileHandleForReading.readDataToEndOfFile(); errGroup.leave() }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        errGroup.wait(); p.waitUntilExit(); killer.cancel()
-        procLock.lock(); if activeProcess === p { activeProcess = nil }; procLock.unlock()
-        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if p.terminationStatus != 0 || text.isEmpty {
-            let e = (String(data: errData, encoding: .utf8) ?? "") + text
+        registerActiveProcess(p)
+        defer { clearActiveProcess(p) }
+        // no input = stdin is /dev/null, otherwise the CLI waits ~3 s for it
+        guard let res = try? ProcessRunner.run(p, timeout: timeout, cancel: cancel) else { return (nil, "Could not start \(cloudName) CLI.") }
+        if res.timedOut { return (nil, "\(cloudName) CLI timed out.") }
+        let text = String(data: res.stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if res.status != 0 || text.isEmpty {
+            let e = (String(data: res.stderr, encoding: .utf8) ?? "") + text
             if e.lowercased().contains("auth") || e.lowercased().contains("login") { return (nil, "\(cloudName) CLI is signed out. Run  \(useAgy ? "agy login" : "claude  (then /login)")  in Terminal, then try again.") }
             return (nil, "\(cloudName) CLI did not answer.")
         }
