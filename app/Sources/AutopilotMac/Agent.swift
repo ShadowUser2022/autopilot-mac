@@ -14,7 +14,7 @@ final class AgentLoop {
     private var loopCancel = CancelToken()       // replaced with `token`: aborts model calls and Safari JS
     private var actGate = CancelToken()          // Stop and new goals cancel queued bridge actions
     /// A step waiting for the user; `plate` is what it showed, `voiceOK` only for the resume after a mouse pause.
-    private var pending: (run: () -> Void, drop: () -> Void, plate: String, voiceOK: Bool)?
+    private var pending: Pending?
     private var promptSeq = 0
     private var prompt: (seq: Int, isLoop: Bool)?   // our Touch ID sheet, while it is up or about to be
     private var awaitingApp = false
@@ -31,6 +31,32 @@ final class AgentLoop {
 
     private(set) var isActive = false
     private var startedByBridge = false          // only such a task may be steered over the socket
+
+    private typealias Pending = (run: () -> Void, drop: () -> Void, plate: String, voiceOK: Bool)
+
+    /// The task stands still because the user took the mouse, the talk key or the text bar.
+    private struct Pause {
+        var serial: Int                  // only the newest poll chain acts
+        var stashed: Pending?            // a step that was waiting for Enter: put back untouched if nothing is said
+        var afterYield: Bool             // the user took the mouse: say when it is free again
+        var since: Date                  // keys pressed after this end the auto-resume
+        var held = false                 // a new task that has not started: whatever is in front is not a switch
+        var deadline: Date
+        let frontAtPause: pid_t?         // background Safari work: the app the user was already in
+        var switchedApp = false
+        var typed = false
+        var countdownAt: Date?
+        var spoken = 0                   // last countdown number said
+    }
+    private var pause: Pause?
+    private var pauseSerial = 0
+    private var countdownBreaks = 0      // countdowns the user interrupted since the last action or ⏎
+    private var announceResume = false   // the next verified action ends a mouse pause
+    private var confirmedAt = Date.distantPast
+    private var staleCount = 0           // observed elements in a row that changed before the action
+    private static let maxStale = 3
+    var isPaused: Bool { pause != nil }
+    var isCountingDown: Bool { pause?.countdownAt != nil }
 
     struct Item {
         let el: AXUIElement?
@@ -65,6 +91,10 @@ final class AgentLoop {
     private func supersede() {
         goalID += 1
         awaitingApp = false
+        clearPause()
+        countdownBreaks = 0
+        announceResume = false
+        staleCount = 0
         dropPending()
         dismissPrompt()
         actGate.cancel()
@@ -78,6 +108,22 @@ final class AgentLoop {
         var plate = ""
         if case .agentStep(let text) = agent.voice { plate = text }
         pending = (run, onDrop, plate, voiceOK)
+        pendingSeq += 1
+    }
+
+    private var pendingSeq = 0
+    /// Shorter than the bridge client's 60 s wait: a late Enter must not run a step the caller gave up on.
+    private let bridgeStepLifetime: TimeInterval = 40
+
+    /// `replyBy` covers the time already spent on the access window and reading the screen.
+    private func expirePending(_ seq: Int, replyBy: Date?) {
+        let wait = max(0, min(bridgeStepLifetime, replyBy?.timeIntervalSinceNow ?? bridgeStepLifetime))
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self = self, seq == self.pendingSeq, self.pending != nil else { return }
+            self.dropPending()
+            if case .agentStep = self.agent.voice { self.agent.voice = .idle }
+            self.agent.status = "Step expired: not confirmed in time."
+        }
     }
 
     private func dropPending() {
@@ -155,7 +201,7 @@ final class AgentLoop {
     /// Bridge "steer": false when there is no running task that the bridge started.
     func steerBridgeTask(_ note: String) -> Bool {
         guard isActive, startedByBridge, !agent.stopped else { return false }
-        steer(note)
+        steer(note, byUser: false)
         return true
     }
 
@@ -179,6 +225,8 @@ final class AgentLoop {
         if agent.executionMode == .skydiveFlow {
             UserYieldMonitor.shared.start { [weak self] in self?.pauseOnYield() }
         }
+        if userIsComposing && pinnedApp == nil { pinnedApp = frontApp(goalHint: goal) }   // fixed before the wait
+        if holdNewLoop() { return }
         step(goal, 1, token)
     }
 
@@ -196,6 +244,7 @@ final class AgentLoop {
 
     /// Enter pressed: confirm proposed step (or resume after yield).
     func confirm() {
+        confirmedAt = Date()
         UserYieldMonitor.shared.clearYield()
         let p = pending
         pending = nil
@@ -204,16 +253,32 @@ final class AgentLoop {
 
     /// "continue" by voice only resumes after a mouse pause: running a proposed step takes ⏎ or a click.
     func confirmByVoice() {
+        if let p = pause {
+            guard p.stashed != nil else { return resumeNow(byHand: true) }
+            interjectionEnded()
+            agent.status = "Press ⏎ to run this step (not by voice)."
+            return
+        }
         guard let p = pending, !p.voiceOK else { return confirm() }
         agent.voice = .agentStep(p.plate)
         agent.status = "Press ⏎ to run this step (not by voice)."
     }
 
-    /// Live voice/text steering while the loop is running.
-    func steer(_ note: String) {
+    /// Live voice/text steering while the loop is running. A bridge note never ends a pause the user caused.
+    func steer(_ note: String, byUser: Bool = true) {
         guard isActive, !agent.stopped else { return }
         steeringNotes.append(note)
-        if awaitingApp { return }   // the first step has not started yet and will see the note
+        if let p = pause {
+            guard byUser else { return }   // applied when the task carries on
+            clearPause()
+            p.stashed?.drop()
+            announceResume = announceResume || p.afterYield
+            countdownBreaks = 0
+        }
+        if awaitingApp {   // the first step has not started yet and will see the note
+            agent.voice = .agentThinking("Noted: \(note)")
+            return
+        }
         dropPending()
         dismissPrompt(loopOnly: true)
         UserYieldMonitor.shared.clearYield()
@@ -226,29 +291,216 @@ final class AgentLoop {
         }
     }
 
+    // MARK: - Pause and resume (mouse yield, talk key, text bar)
+    private let yieldIdleDelay: TimeInterval = 2      // before a native fallback takes the pointer
+    private let resumeIdleDelay: TimeInterval = 3     // quiet time before the countdown starts
+    private let yieldWaitLimit: TimeInterval = 30
+    private let talkWaitLimit: TimeInterval = 120     // an open text bar or recording cannot hold a bridge caller longer
+    static let maxCountdownBreaks = 3
+
+    enum ResumeGate: Equatable { case wait, countdown, enterOnly }
+
+    /// May a paused task take the mouse back by itself?
+    static func resumeGate(idle: Bool, switchedApp: Bool, typed: Bool, textBarOpen: Bool, voiceBusy: Bool, breaks: Int) -> ResumeGate {
+        if switchedApp || typed || textBarOpen || voiceBusy || breaks >= maxCountdownBreaks { return .enterOnly }
+        return idle ? .countdown : .wait
+    }
+
+    /// The number to show and say this far into the countdown; 0 = go. The first one is a whole sentence.
+    static func countdownNumber(_ elapsed: TimeInterval) -> Int {
+        elapsed < 1.7 ? 3 : (elapsed < 2.7 ? 2 : (elapsed < 3.7 ? 1 : 0))
+    }
+
     private func pauseOnYield() {
         // Touching the sensor or picking a grace pill moves the mouse: nothing runs without Touch ID anyway.
         guard isActive, agent.executionMode == .skydiveFlow, !agent.stopped, prompt?.isLoop != true else {
             return UserYieldMonitor.shared.clearYield()
         }
+        if pause != nil { pause?.afterYield = true; return }
         // A step already waiting for Enter runs nothing by itself: moving to its button must not replace it.
         guard pending == nil else { return UserYieldMonitor.shared.clearYield() }
         bumpToken()
-        let t = token
-        let resumeGoal = currentGoal
-        agent.voice = .agentStep("Paused (you moved the mouse) · ⏎ Resume")
-        setPending({ [weak self] in
-            guard let self = self, t == self.token, !self.agent.stopped else { return }
-            UserYieldMonitor.shared.clearYield()
-            self.step(resumeGoal, self.history.count + 1, t)
-        }, voiceOK: true)
-        if taskDoneCallback != nil {
-            let appName = pinnedApp?.localizedName ?? frontApp()?.localizedName ?? ""
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
-                guard let self = self, t == self.token, UserYieldMonitor.shared.isYielded else { return }
-                self.finish("Paused because user moved the mouse.", status: "yielded", appName: appName)
+        beginPause(stashed: nil, afterYield: true)
+        showPaused("Waiting until your mouse is free… · ⏎ Resume")
+    }
+
+    /// Talk key or text bar during a task: it stops now, before anything is recognised. False = no task to pause.
+    @discardableResult
+    func holdForUser() -> Bool {
+        guard isActive, !agent.stopped else { return false }
+        Speaker.stop()
+        if pause != nil {
+            pause?.countdownAt = nil
+            dropPending()   // the pause plate: ⏎ must not resume while the user is talking or typing
+        } else {
+            let waiting = pending
+            pending = nil
+            if waiting == nil {
+                bumpToken()
+                dismissPrompt(loopOnly: true)
             }
+            beginPause(stashed: waiting, afterYield: false)
         }
+        return true
+    }
+
+    private var userIsComposing: Bool { TextBar.shared.isOpen || VoiceController.shared.isTalking }
+
+    /// A new task must not take over while the user is typing or talking: it starts paused. False = nobody is.
+    private func holdNewLoop() -> Bool {
+        guard userIsComposing else { return false }
+        VoiceController.shared.claimForTask()
+        holdForUser()
+        pause?.held = true
+        if TextBar.shared.isOpen { agent.voice = .message("Paused while you type  ·  Esc closes") }
+        return true
+    }
+
+    /// Nothing was said or typed (or it was not recognised): carry on the same way as after a mouse pause.
+    func interjectionEnded(_ note: String? = nil) {
+        guard isActive, !agent.stopped, let p = pause,
+              !VoiceController.shared.isCapturing, !TextBar.shared.isOpen else { return }
+        if let note = note { agent.status = note }
+        if let step = p.stashed {
+            clearPause()
+            UserYieldMonitor.shared.clearYield()
+            dropPending()
+            pending = step
+            agent.voice = .agentStep(step.plate)
+            return
+        }
+        // Without SkyDive Flow nothing takes the pointer before ⏎: just look again.
+        guard agent.executionMode == .skydiveFlow else { return resumeNow(byHand: false) }
+        pauseSerial += 1
+        pause?.serial = pauseSerial
+        pause?.since = Date()
+        pause?.deadline = Date().addingTimeInterval(yieldWaitLimit)
+        pause?.countdownAt = nil
+        showPaused((note.map { "\($0) · " } ?? "") + "Paused · ⏎ Resume")
+        pollPause(pauseSerial)
+    }
+
+    private func beginPause(stashed: Pending?, afterYield: Bool) {
+        pauseSerial += 1
+        pause = Pause(serial: pauseSerial, stashed: stashed, afterYield: afterYield, since: Date(),
+                      deadline: Date().addingTimeInterval(yieldWaitLimit),
+                      frontAtPause: UserYieldMonitor.shared.pausedForBackgroundSafari
+                          ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil)
+        pollPause(pauseSerial)
+    }
+
+    private func clearPause() {
+        if pause?.countdownAt != nil { Speaker.stop() }
+        pause = nil
+    }
+
+    /// The pause plate; ⏎ (or its button) resumes.
+    private func showPaused(_ text: String) {
+        if pending?.plate == text && agent.voice == .agentStep(text) { return }
+        agent.voice = .agentStep(text)
+        setPending({ [weak self] in self?.resumeNow(byHand: true) }, voiceOK: true)
+    }
+
+    private func pollPause(_ serial: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self = self, self.isActive, !self.agent.stopped, let p = self.pause, p.serial == serial else { return }
+            if self.tickPause() { self.pollPause(serial) }
+        }
+    }
+
+    /// One look at the pause; false = stop polling (resumed, gave up, or only ⏎ is left).
+    private func tickPause() -> Bool {
+        guard var p = pause else { return false }
+        let now = Date()
+        let busy = VoiceController.shared.isCapturing, typing = TextBar.shared.isOpen
+        let talking = busy || typing
+        if !talking && p.stashed == nil {
+            if !p.held, let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, let target = pinnedApp?.processIdentifier,
+               front != target, front != getpid(), front != p.frontAtPause { p.switchedApp = true }
+            if UserYieldMonitor.shared.keyPressed(since: p.since) { p.typed = true }
+        }
+        let gate: ResumeGate = p.stashed != nil ? .wait : Self.resumeGate(
+            idle: UserYieldMonitor.shared.userIdle(for: resumeIdleDelay), switchedApp: p.switchedApp, typed: p.typed,
+            textBarOpen: typing, voiceBusy: busy, breaks: countdownBreaks)
+
+        if let started = p.countdownAt {
+            let elapsed = now.timeIntervalSince(started)
+            if gate == .enterOnly || !UserYieldMonitor.shared.userIdle(for: elapsed) {
+                if gate != .enterOnly { countdownBreaks += 1 }
+                Speaker.stop()
+                p.countdownAt = nil
+                pause = p
+                if !talking { showPaused(pausedText(p)) }
+                return true
+            }
+            let number = Self.countdownNumber(elapsed)
+            if number == 0 {
+                pause = p
+                if Speaker.isSpeaking && elapsed < 6 { return true }   // let the last number finish
+                resumeNow(byHand: false)
+                return false
+            }
+            if number != p.spoken {
+                p.spoken = number
+                let text = number == 3 ? "I need the mouse in 3" : "\(number)"
+                Speaker.say(text)
+                pause = p
+                showPaused("I need the mouse in \(number) · ⏎ Now")
+                return true
+            }
+            pause = p
+            return true
+        }
+
+        // The wait limit is for a run_task caller only: a local task goes on waiting for a free mouse.
+        let expired = taskDoneCallback != nil && now >= p.deadline
+        if expired && p.stashed == nil && !talking {
+            pause = p
+            showPaused(countdownBreaks >= Self.maxCountdownBreaks || p.typed || p.switchedApp
+                ? pausedText(p) : "Paused (you are using the mouse) · ⏎ Resume")
+            giveUpBridgeCaller()
+            return false
+        }
+        if talking && now >= p.since.addingTimeInterval(talkWaitLimit) && taskDoneCallback != nil {
+            pause = p
+            giveUpBridgeCaller()
+            return false
+        }
+        if gate == .countdown && !expired {
+            p.countdownAt = now
+            p.spoken = 0
+        }
+        pause = p
+        if gate == .enterOnly && !talking { showPaused(pausedText(p)) }
+        return true
+    }
+
+    private func pausedText(_ p: Pause) -> String {
+        if countdownBreaks >= Self.maxCountdownBreaks { return "Paused (countdown interrupted \(countdownBreaks) times) · ⏎ Resume" }
+        if p.typed { return "Paused (you typed) · ⏎ Resume" }
+        if p.switchedApp { return "Paused (you switched apps) · ⏎ Resume" }
+        return "Waiting until your mouse is free… · ⏎ Resume"
+    }
+
+    /// A run_task caller must hear back instead of timing out; the loop ends for it as before.
+    private func giveUpBridgeCaller() {
+        guard taskDoneCallback != nil else { return }
+        let appName = pinnedApp?.localizedName ?? frontApp()?.localizedName ?? ""
+        finish("Paused because user is using the mouse.", status: "yielded", appName: appName)
+    }
+
+    /// `byHand`: ⏎ or "continue". Otherwise the countdown ran out, or there is nothing to count down for.
+    private func resumeNow(byHand: Bool) {
+        guard isActive, !agent.stopped, let p = pause else { return }
+        pause = nil
+        if byHand { countdownBreaks = 0 }
+        announceResume = announceResume || p.afterYield
+        dropPending()
+        UserYieldMonitor.shared.clearYield()
+        agent.voice = .agentThinking("Continuing…")
+        if awaitingApp { return }   // the first step starts when the app is there
+        bumpToken()
+        step(currentGoal, history.count + 1, token)
     }
 
     private func resolveTaskCallback(status: String, appName: String, message: String) {
@@ -271,6 +523,8 @@ final class AgentLoop {
         resolveTaskCallback(status: resolvedStatus, appName: resolvedApp, message: message)
         SafariBridge.shared.clearPin()
         UserYieldMonitor.shared.pausedForBackgroundSafari = false
+        clearPause()
+        announceResume = false
         dropPending()
         dismissPrompt(loopOnly: true)
         bumpToken()
@@ -339,7 +593,7 @@ final class AgentLoop {
     }
 
     private func step(_ goal: String, _ n: Int, _ t: Int) {
-        guard t == token, !agent.stopped else { return }
+        guard t == token, !agent.stopped, pause == nil else { return }
         if let s = ScopeLock.shared.current, !ScopeLock.shared.isTargetAlive(s) {
             return finish("Blocked: locked target “\(s.shortTitle)” is closed or off-screen.", status: "blocked", appName: s.appName)
         }
@@ -349,6 +603,7 @@ final class AgentLoop {
         guard let app = (pinnedApp?.isTerminated == false ? pinnedApp : nil) ?? frontApp(goalHint: goal) else {
             return finish("No app in front to work with.", status: "error")
         }
+        if pinnedApp == nil { pinnedApp = app }   // fixed at the first step: a resume never retargets
         let useSafariJS = canUseSafariJS(for: app)
         UserYieldMonitor.shared.pausedForBackgroundSafari = useSafariJS
         let needActivate = !useSafariJS && (NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier) && !UserYieldMonitor.shared.isYielded
@@ -475,11 +730,14 @@ final class AgentLoop {
                 let guardRole = targetRole.isEmpty ? (focused?.role ?? "") : targetRole
                 let controlNames = [Guard.controlName(targetLabel, role: targetRole, isContent: labelIsContent),
                                     focused.flatMap { Guard.controlName($0.label, role: $0.role, isContent: $0.isContent) }].compactMap { $0 }
-                let risk = Guard.classifyAction(act, targetRole: guardRole, targetLabel: guardLabel, windowTitle: guardWindow, appBundleID: bundleID, appName: appName, isInsideFileDialog: hasSheetDialog, focusedRole: focusedRole, controlNames: controlNames)
+                var risk = Guard.classifyAction(act, targetRole: guardRole, targetLabel: guardLabel, windowTitle: guardWindow, appBundleID: bundleID, appName: appName, isInsideFileDialog: hasSheetDialog, focusedRole: focusedRole, controlNames: controlNames)
                 if risk == .never {
                     Journal.shared.log(heard: goal, action: act.kind.rawValue, target: act.summary, result: "blocked")
                     return self.finish("Blocked for safety: \(act.summary)")
                 }
+                // Raw coordinates that press something we cannot name: fail closed, as for bridge actions.
+                let unnamed = Guard.isUnnamedPress(act, targetLabel: Self.spotName(targetLabel, dom: matchedDOMItem), dropLabel: dropLabel)
+                if unnamed { risk = .risky }
 
                 let desc = targetLabel.isEmpty ? act.summary : "\(act.summary) “\(targetLabel)”"
                 if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok {
@@ -504,7 +762,7 @@ final class AgentLoop {
 
                 // Risky actions: highlight target for 0.6s, then prompt strict Touch ID directly (or use active publishing grace)
                 if risk == .risky {
-                    let graceEligible = Guard.canUsePublishingGrace(act, targetLabel: guardLabel, windowTitle: guardWindow, appBundleID: bundleID, isInsideFileDialog: hasSheetDialog, focusedRole: focusedRole, targetRole: guardRole)
+                    let graceEligible = !unnamed && Guard.canUsePublishingGrace(act, targetLabel: guardLabel, windowTitle: guardWindow, appBundleID: bundleID, isInsideFileDialog: hasSheetDialog, focusedRole: focusedRole, targetRole: guardRole)
                     if graceEligible && Biometric.isGraceActive(forPID: app.processIdentifier) {
                         let highlightRect = targetEl.flatMap { AX.frame($0) } ?? CGRect(x: cursorPt.x - 24, y: cursorPt.y - 16, width: 48, height: 32)
                         let graceLabel = Biometric.formattedGrace(Biometric.remainingGraceSeconds)
@@ -550,6 +808,7 @@ final class AgentLoop {
                             if chosenGrace > 0 && graceEligible {
                                 self.agent.startGraceCountdown()
                             }
+                            self.confirmedAt = Date()
                             self.runConfirmedStep(act: act, el: targetEl, domItem: matchedDOMItem, safariPID: useSafariJS ? app.processIdentifier : nil, cursorPt: cursorPt, bundleID: bundleID, stepTag: stepTag, isContent: labelIsContent, desc: desc, goal: goal, n: n, t: t)
                         }
                     }
@@ -607,11 +866,24 @@ final class AgentLoop {
                     // A mouse yield sets up its own Resume; anything else must end the loop, not leave it hanging.
                     if !UserYieldMonitor.shared.isYielded {
                         Journal.shared.log(heard: goal, action: act.kind.rawValue, target: desc, result: "failed")
-                        self.finish("Could not perform: \(desc)", status: "error")
+                        if safariPID == nil && OwnUI.covers(cursorPt) {
+                            self.finish("Blocked: Autopilot's own window covers that spot.", status: "blocked")
+                        } else {
+                            self.finish("Could not perform: \(desc)", status: "error")
+                        }
                     }
                     return
                 }
-                self.agent.voice = .agentThinking(verified ? "Waiting for the app…" : "Click sent, not confirmed. Looking again…")
+                self.countdownBreaks = 0
+                self.staleCount = 0
+                var note = verified ? "Waiting for the app…" : "Click sent, not confirmed. Looking again…"
+                if verified && self.announceResume {
+                    self.announceResume = false
+                    note = "Done, the mouse is yours."
+                    self.agent.status = note
+                    Speaker.say(note)
+                }
+                self.agent.voice = .agentThinking(note)
                 let settle = self.agent.executionMode == .skydiveFlow ? 0.55 : 0.95
                 DispatchQueue.main.asyncAfter(deadline: .now() + settle) {
                     self.step(goal, n + 1, t)
@@ -627,7 +899,19 @@ final class AgentLoop {
                     // Cancelled: no fallback, and no error that would end a newer loop.
                     guard let self = self, t == self.token, !self.agent.stopped else { return }
                     if res.needsAXFallback {
+                        if self.waitForFreePointer() { return }
                         ActionRunner.execute(act, element: el, appBundleID: bundleID, onTextPosted: textPosted, abortCheck: abort) { finishStep($0, true) }
+                        return
+                    }
+                    if res.error?.hasPrefix(SafariBridge.staleError) == true {
+                        // The page moved under us: nothing was done, look again.
+                        Journal.shared.log(heard: goal, action: act.kind.rawValue, target: desc, result: "stale")
+                        self.staleCount += 1
+                        guard self.staleCount < Self.maxStale else {
+                            return self.finish("The element keeps changing, so nothing was done: \(desc)", status: "error", appName: "Safari")
+                        }
+                        self.agent.voice = .agentThinking("The page changed. Looking again…")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { self.step(goal, n + 1, t) }
                         return
                     }
                     self.finish(res.error ?? "Safari action failed.", status: "error", appName: "Safari")
@@ -635,7 +919,19 @@ final class AgentLoop {
             }
             return
         }
+        if safariPID != nil && waitForFreePointer() { return }   // Safari drag
         ActionRunner.execute(act, element: el, appBundleID: bundleID, onTextPosted: textPosted, abortCheck: abort) { finishStep($0, true) }
+    }
+
+    /// Background Safari work ignores the mouse; native input does not. True = paused, the step is retried later.
+    private func waitForFreePointer() -> Bool {
+        UserYieldMonitor.shared.pausedForBackgroundSafari = false
+        // The ⏎, click or Touch ID that confirmed this step is not the user being busy: only later input counts.
+        let quiet = min(yieldIdleDelay, max(0, Date().timeIntervalSince(confirmedAt) - 0.3))
+        guard agent.executionMode == .skydiveFlow, !UserYieldMonitor.shared.userIdle(for: quiet) else { return false }
+        UserYieldMonitor.shared.markYielded()
+        pauseOnYield()
+        return true
     }
 
     // MARK: - Decide next SkyDive action
@@ -820,6 +1116,11 @@ final class AgentLoop {
             return (Array((out + found + ocr).prefix(90)), winTitle)
         }
         return (Array((out + found).prefix(90)), winTitle)
+    }
+
+    /// What a raw point landed on, by name. The Safari collector calls a nameless element by its role.
+    private static func spotName(_ label: String, dom: SafariBridge.DOMItem?) -> String {
+        dom.map { $0.label == $0.axRole } == true ? "" : label
     }
 
     /// Tab names and long link, button or menu texts are usually page titles or mail subjects, not control names.
@@ -1203,10 +1504,11 @@ final class AgentLoop {
                 guard goalAtAccept == self.goalID else { return }   // replaced or stopped; already answered
                 self.awaitingApp = false
                 self.pinnedApp = targetApp
-                targetApp?.activate(options: [.activateIgnoringOtherApps])
+                if !self.userIsComposing { targetApp?.activate(options: [.activateIgnoringOtherApps]) }
                 if self.agent.executionMode == .skydiveFlow {
                     UserYieldMonitor.shared.start { [weak self] in self?.pauseOnYield() }
                 }
+                if self.holdNewLoop() { return }
                 let delay = targetApp != nil ? 0.25 : 0.05
                 let tok = self.token
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
@@ -1215,17 +1517,17 @@ final class AgentLoop {
             }
 
             if let name = appName, !name.isEmpty {
-                if let running = self.resolveTargetApp(name, activate: true) {
+                if let running = self.resolveTargetApp(name, activate: !self.userIsComposing) {
                     beginLoop(with: running)
                     return
                 }
-                let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-a", name]
+                let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = (self.userIsComposing ? ["-g"] : []) + ["-a", name]
                 try? p.run()
                 let startedAt = Date()
                 self.awaitingApp = true
                 func waitApp() {
                     guard !self.agent.stopped, goalAtAccept == self.goalID, self.taskDoneCallback != nil else { return }
-                    if let found = self.resolveTargetApp(name, activate: true) {
+                    if let found = self.resolveTargetApp(name, activate: !self.userIsComposing) {
                         beginLoop(with: found)
                     } else if Date().timeIntervalSince(startedAt) >= 4.5 {
                         self.finish("Could not launch or find app “\(name)”.", status: "error", appName: name)
@@ -1255,6 +1557,7 @@ final class AgentLoop {
     }
 
     func executeExternalAction(_ dict: [String: Any], completion: @escaping ([String: Any]) -> Void) {
+        let replyBy = dict["replyBy"] as? Date
         let completion = Self.once(completion)
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { completion(["ok": false, "error": "deallocated"]); return }
@@ -1403,9 +1706,7 @@ final class AgentLoop {
                     return
                 }
                 // Raw coordinates that press something we cannot name: fail closed.
-                let presses = [ActionKind.click, .doubleClick, .rightClick, .drag, .type].contains(act.kind)
-                // (A drag's destination is always raw coordinates.)
-                let unnamed = (pick == nil && act.point != nil && presses && targetLabel.isEmpty) || (act.kind == .drag && dropLabel.isEmpty)
+                let unnamed = Guard.isUnnamedPress(act, targetLabel: Self.spotName(targetLabel, dom: matchedDOMItem), dropLabel: dropLabel)
                 if unnamed { risk = .risky }
 
                 let cursorPt = act.point ?? CGPoint(x: 500, y: 340)
@@ -1443,6 +1744,7 @@ final class AgentLoop {
                             let partial = !ok && typedSome
                             Journal.shared.log(heard: "MCP/Bridge", action: act.kind.rawValue, target: desc, result: ok ? "done" : (partial ? "partial" : "failed"))
                             var out: [String: Any] = ["ok": ok, "executed": ok, "action": act.kind.rawValue, "target": desc]
+                            if !ok && OwnUI.covers(cursorPt) { out["error"] = "Blocked: Autopilot's own window covers that spot." }
                             if partial { out["note"] = "Interrupted: part of the text was typed. Clear the field before retyping." }
                             completion(out)
                         }
@@ -1462,7 +1764,10 @@ final class AgentLoop {
                             DispatchQueue.main.async {
                                 if gate.isCancelled { completion(stoppedReply) }
                                 else if res.needsAXFallback { runNative() }
-                                else { completion(["ok": false, "error": res.error ?? "Safari JS action failed."]) }
+                                else {
+                                    let again = res.error?.hasPrefix(SafariBridge.staleError) == true ? " Observe again." : ""
+                                    completion(["ok": false, "error": (res.error ?? "Safari JS action failed.") + again])
+                                }
                             }
                         }
                         return
@@ -1542,8 +1847,9 @@ final class AgentLoop {
                         self?.agent.voice = .idle
                         performNow()
                     }, onDrop: {
-                        completion(["ok": false, "stopped": true, "error": "Cancelled before it was confirmed."])
+                        completion(["ok": false, "stopped": true, "error": "Not confirmed in time or cancelled. Nothing was done."])
                     })
+                    self.expirePending(self.pendingSeq, replyBy: replyBy)
                     return
                 }
 

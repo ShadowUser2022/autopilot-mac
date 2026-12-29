@@ -237,6 +237,7 @@ final class TaskRunner {
         }
         // A spoken "yes" still counting down for an earlier dry step must not confirm this one.
         if real { VoiceController.shared.cancelCountdown() }
+        VoiceController.shared.newQuestion()
         agent.voice = .step(text: "\(i + 1)/\(task.steps.count): \(what) in \(s.appName)", real: real)
         advance = { [weak self] in
             guard let self = self, token == self.runToken, !self.agent.stopped else { return }

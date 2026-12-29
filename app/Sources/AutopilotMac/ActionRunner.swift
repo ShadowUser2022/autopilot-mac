@@ -66,10 +66,83 @@ struct AgentAction {
     }
 }
 
+/// Autopilot's own clickable windows, panels and menu-bar item: the agent must never press or type into them.
+/// Click-through overlays are ignored, and nothing here concerns the user's own mouse and keyboard. Main thread only.
+enum OwnUI {
+    struct Surface {
+        let frame: CGRect          // Quartz coordinates, the clickable part only
+        let visible: Bool
+        let clickThrough: Bool
+    }
+
+    static func hit(_ p: CGPoint, _ surfaces: [Surface]) -> Bool {
+        surfaces.contains { $0.visible && !$0.clickThrough && $0.frame.contains(p) }
+    }
+
+    static func covers(_ p: CGPoint) -> Bool { hit(p, surfaces(at: p)) }
+
+    /// AppKit screen point (bottom-left origin) to Quartz (top-left).
+    static func quartz(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: p.x, y: (NSScreen.screens.first?.frame.height ?? 0) - p.y)
+    }
+
+    private static func ownWindowList() -> [[String: Any]] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.filter { ($0[kCGWindowOwnerPID as String] as? Int32) == getpid() }
+    }
+
+    /// An ordinary window (Settings) can lie behind the app being worked on: a click there does not reach it.
+    private static func buried(_ number: Int, at p: CGPoint) -> Bool {
+        for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [] {   // front to back
+            if (w[kCGWindowNumber as String] as? Int) == number { return false }
+            guard (w[kCGWindowLayer as String] as? Int) == 0, (w[kCGWindowOwnerPID as String] as? Int32) != getpid(),
+                  ((w[kCGWindowAlpha as String] as? Double) ?? 1) > 0.05,
+                  let b = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b) else { continue }
+            if r.contains(p) { return true }
+        }
+        return false
+    }
+
+    private static func surfaces(at p: CGPoint) -> [Surface] {
+        var out: [Surface] = []
+        var known = Set<CGWindowID>()
+        for w in NSApp.windows {
+            if w.windowNumber > 0 { known.insert(CGWindowID(w.windowNumber)) }
+            var r = w.frame
+            if let pad = (w.contentView as? HitPadded)?.hitInsets {   // shadow margins let clicks through
+                r = CGRect(x: r.minX + pad.left, y: r.minY + pad.bottom,
+                           width: max(0, r.width - pad.left - pad.right), height: max(0, r.height - pad.top - pad.bottom))
+            }
+            let topLeft = quartz(CGPoint(x: r.minX, y: r.maxY))
+            out.append(Surface(frame: CGRect(origin: topLeft, size: r.size),
+                               visible: w.isVisible && w.alphaValue > 0.01 && !(w.level == .normal && buried(w.windowNumber, at: p)),
+                               clickThrough: w.ignoresMouseEvents))
+        }
+        // An open menu is not always in NSApp.windows.
+        for w in ownWindowList() where isMenu(w) && !known.contains((w[kCGWindowNumber as String] as? CGWindowID) ?? 0) {
+            guard let b = w[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: b) else { continue }
+            out.append(Surface(frame: frame, visible: ((w[kCGWindowAlpha as String] as? Double) ?? 1) > 0.01, clickThrough: false))
+        }
+        return out
+    }
+
+    private static func isMenu(_ w: [String: Any]) -> Bool {
+        (w[kCGWindowLayer as String] as? Int) == Int(CGWindowLevelForKey(.popUpMenuWindow))
+    }
+
+    /// Would a key posted now end up in Autopilot: its text bar, a settings window, an alert, its open menu?
+    static var receivesKeys: Bool {
+        NSApp.keyWindow?.isVisible == true
+            || NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
+            || ownWindowList().contains(where: isMenu)
+    }
+}
+
 /// Full SkyDive mouse & keyboard execution via Accessibility and CGEvent.
 enum ActionRunner {
     static let syntheticTag: Int64 = 0x4150_4D43   // "APMC"
     private(set) static var lastSyntheticAt: Date = .distantPast   // synthetic mouse events only
+    private(set) static var lastSyntheticScrollAt: Date = .distantPast
 
     /// `release` lets a held mouse button be let go even after Stop. `toPid` skips our own global hotkeys.
     private static func post(_ ev: CGEvent?, toPid: pid_t? = nil, release: Bool = false) {
@@ -77,6 +150,7 @@ enum ActionRunner {
         ev.setIntegerValueField(.eventSourceUserData, value: syntheticTag)
         // Keys and scrolling move no pointer: stamping them would hide the real mouse from Yield while we type.
         if ![CGEventType.keyDown, .keyUp, .scrollWheel].contains(ev.type) { lastSyntheticAt = Date() }
+        if ev.type == .scrollWheel { lastSyntheticScrollAt = Date() }
         if let pid = toPid { ev.postToPid(pid) } else { ev.post(tap: .cghidEventTap) }
     }
 
@@ -96,6 +170,13 @@ enum ActionRunner {
         guard !bundleID.isEmpty,
               let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) else { return }
         app.activate(options: [.activateIgnoringOtherApps])
+    }
+
+    /// Keeps the follow plate off `points` until the action is over. Its callers wait in `bringForward`
+    /// before posting, which gives the window server time to apply it.
+    private static func clearingPlate(_ points: [CGPoint], _ completion: @escaping (Bool) -> Void) -> (Bool) -> Void {
+        let release = AgentModel.shared.clearPlate(for: points)
+        return { ok in release(); completion(ok) }
     }
 
     /// Brings the target app forward and waits for it. `done` gets the PID to act on, or nil = post nothing.
@@ -128,7 +209,7 @@ enum ActionRunner {
             guard let f = AX.frame(el), f.width > 1, f.height > 1 else { return nil }   // gone or hidden
             if !f.insetBy(dx: -2, dy: -2).contains(p) { point = CGPoint(x: f.midX, y: f.midY) }   // it moved
         }
-        guard ScopeLock.shared.validatePoint(point).ok, ownsPoint(point, pid: pid, element: element) else { return nil }
+        guard !OwnUI.covers(point), ScopeLock.shared.validatePoint(point).ok, ownsPoint(point, pid: pid, element: element) else { return nil }
         return point
     }
 
@@ -204,8 +285,13 @@ enum ActionRunner {
         case .rightClick:
             rightClick(at: action.point, element: element, app: appBundleID, abortCheck: abortCheck, completion: completion)
         case .hover:
-            if let p = action.point { hover(at: p) }
-            completion(true)
+            guard let p = action.point else { completion(true); return }
+            let done = clearingPlate([p], completion)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard !AgentModel.shared.stopped, !abortCheck(), !OwnUI.covers(p) else { return done(false) }
+                hover(at: p)
+                done(true)
+            }
         case .drag:
             guard let from = action.point, let to = action.toPoint else { completion(false); return }
             drag(from: from, to: to, element: element, app: appBundleID, abortCheck: abortCheck, completion: completion)
@@ -227,28 +313,30 @@ enum ActionRunner {
 
     static func click(_ el: AXUIElement?, at p: CGPoint?, app bundleID: String,
                       abortCheck: @escaping () -> Bool = { false }, completion: @escaping (Bool) -> Void = { _ in }) {
+        let done = clearingPlate(p.map { [$0] } ?? [], completion)
         bringForward(bundleID, element: el, abortCheck: abortCheck) { pid in
-            guard let pid = pid, !pasteBlocked(el, pid: pid) else { return completion(false) }
+            guard let pid = pid, !pasteBlocked(el, pid: pid), el.map({ AX.pid($0) }) != getpid() else { return done(false) }
             if let el = el {
                 // A press that opens a modal can time out after it already happened: never follow it with a posted click.
                 let result = AXUIElementPerformAction(el, kAXPressAction as CFString)
-                if result == .success || result == .cannotComplete { return completion(true) }
+                if result == .success || result == .cannotComplete { return done(true) }
             }
             guard let p = p, let q = verifiedPoint(p, element: el, pid: pid),
-                  let src = CGEventSource(stateID: .hidSystemState) else { return completion(false) }
+                  let src = CGEventSource(stateID: .hidSystemState) else { return done(false) }
             post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .left))
             post(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: q, mouseButton: .left))
             post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: q, mouseButton: .left))
-            completion(true)
+            done(true)
         }
     }
 
     static func doubleClick(at p: CGPoint?, element: AXUIElement?, app bundleID: String,
                             abortCheck: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
+        let done = clearingPlate(p.map { [$0] } ?? [], completion)
         bringForward(bundleID, element: element, abortCheck: abortCheck) { pid in
             guard let pid = pid, !pasteBlocked(element, pid: pid),
                   let p = p, let q = verifiedPoint(p, element: element, pid: pid),
-                  let src = CGEventSource(stateID: .hidSystemState) else { return completion(false) }
+                  let src = CGEventSource(stateID: .hidSystemState) else { return done(false) }
             post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .left))
             for clickState in [Int64(1), Int64(2)] {
                 if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: q, mouseButton: .left) {
@@ -260,19 +348,20 @@ enum ActionRunner {
                     post(up)
                 }
             }
-            completion(true)
+            done(true)
         }
     }
 
     static func rightClick(at p: CGPoint?, element: AXUIElement?, app bundleID: String,
                            abortCheck: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
+        let done = clearingPlate(p.map { [$0] } ?? [], completion)
         bringForward(bundleID, element: element, abortCheck: abortCheck) { pid in
             guard let pid = pid, let p = p, let q = verifiedPoint(p, element: element, pid: pid),
-                  let src = CGEventSource(stateID: .hidSystemState) else { return completion(false) }
+                  let src = CGEventSource(stateID: .hidSystemState) else { return done(false) }
             post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .right))
             post(CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: q, mouseButton: .right))
             post(CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: q, mouseButton: .right))
-            completion(true)
+            done(true)
         }
     }
 
@@ -283,10 +372,11 @@ enum ActionRunner {
 
     static func drag(from: CGPoint, to: CGPoint, element: AXUIElement?, app bundleID: String,
                      abortCheck: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
+        let done = clearingPlate([from, to], completion)
         bringForward(bundleID, element: element, abortCheck: abortCheck) { pid in
             guard let pid = pid, let a = verifiedPoint(from, element: element, pid: pid),
-                  let b = verifiedPoint(to, element: nil, pid: pid) else { return completion(false) }
-            postDrag(from: a, to: b, abortCheck: abortCheck, completion: completion)
+                  let b = verifiedPoint(to, element: nil, pid: pid) else { return done(false) }
+            postDrag(from: a, to: b, abortCheck: abortCheck, completion: done)
         }
     }
 
@@ -321,18 +411,20 @@ enum ActionRunner {
 
     static func scroll(at p: CGPoint?, dx: Double, dy: Double, app bundleID: String,
                        abortCheck: @escaping () -> Bool = { false }, completion: @escaping (Bool) -> Void) {
+        let done = clearingPlate([p ?? OwnUI.quartz(NSEvent.mouseLocation)], completion)
         bringForward(bundleID, element: nil, mustBeFront: p == nil, abortCheck: abortCheck) { pid in
-            guard let pid = pid, let src = CGEventSource(stateID: .hidSystemState) else { completion(false); return }
+            guard let pid = pid, let src = CGEventSource(stateID: .hidSystemState) else { done(false); return }
+            if p == nil && OwnUI.covers(OwnUI.quartz(NSEvent.mouseLocation)) { done(false); return }   // lands under the real pointer
             if let p = p {
-                guard let q = verifiedPoint(p, element: nil, pid: pid) else { completion(false); return }
+                guard let q = verifiedPoint(p, element: nil, pid: pid) else { done(false); return }
                 post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .left))
             }
             let ticks = 6
             let stepY = Int32((dy == 0 && dx == 0 ? -360 : dy) / Double(ticks))
             let stepX = Int32(dx / Double(ticks))
             func tick(_ i: Int) {
-                if AgentModel.shared.stopped || abortCheck() { completion(false); return }
-                if i >= ticks { completion(true); return }
+                if AgentModel.shared.stopped || abortCheck() { done(false); return }
+                if i >= ticks { done(true); return }
                 if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: stepY, wheel2: stepX, wheel3: 0) {
                     post(ev)
                 }
@@ -361,12 +453,12 @@ enum ActionRunner {
                          onTextPosted: (() -> Void)? = nil,
                          abortCheck: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
         bringForward(bundleID, element: el, mustBeFront: true, abortCheck: abortCheck) { pid in
-            guard let pid = pid, el.map({ AX.isSecure($0) }) != true,
+            guard let pid = pid, el.map({ AX.isSecure($0) }) != true, el.map({ AX.pid($0) }) != getpid(),
                   let src = CGEventSource(stateID: .hidSystemState) else { completion(false); return }
             let pieces = chunks(text)
             func send(_ i: Int) {
                 guard i < pieces.count else { completion(true); return }
-                guard !AgentModel.shared.stopped, !abortCheck(), verifyTargetStillFrontmost(pid),
+                guard !AgentModel.shared.stopped, !abortCheck(), verifyTargetStillFrontmost(pid), !OwnUI.receivesKeys,
                       !AX.focusedIsSecure(pid: pid) else { completion(false); return }
                 var chunk = pieces[i]
                 if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
@@ -410,6 +502,7 @@ enum ActionRunner {
             up.flags = flags
             // Plain Return / Esc are also our own confirm / cancel hotkeys: send them straight to the app.
             let direct: pid_t? = !combo.hasModifiers && (combo.key == "return" || combo.key == "esc") ? pid : nil
+            guard direct != nil || !OwnUI.receivesKeys else { completion(false); return }
             post(down, toPid: direct)
             post(up, toPid: direct)
             completion(true)

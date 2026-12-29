@@ -55,6 +55,6 @@ Call `autopilot_run_task(goal, context, app, max_steps)` when the user wants Aut
 
 ## 6. Background Safari JS, 5s Access Gate & Publishing Safety
 
-- By default (`defaultSafariOnly: true`), when `ScopeLock` is unlocked, requests targeting `Safari` show a 5-second countdown HUD prompt (`Разрешить` / `Отмена`) and auto-continue into a `Safari` `ScopeLock` if the user does not respond within 5s; non-Safari apps require explicit Touch ID confirmation (never auto-approved).
+- By default (`defaultSafariOnly: true`), when `ScopeLock` is unlocked, requests targeting `Safari` show a 5-second countdown HUD prompt (`Allow` / `Cancel`) and auto-continue into a `Safari` `ScopeLock` if the user does not respond within 5s; non-Safari apps require explicit Touch ID confirmation (never auto-approved).
 - When targeting `Safari`, `Autopilot.app` inspects and operates web elements via its background `SafariBridge` without stealing window focus or moving the user's physical mouse (`auth`/payment pages and file inputs remain guarded).
-- Risky publishing steps highlight the target for `0.6s` and require strict **Touch ID**, with optional `1 раз` / `+15с` / `+1м` / `+1ч` publishing grace on the HUD or menu bar (`Publish Grace (Touch ID)`) scoped strictly to the target app PID and auto-revoked on screen lock/sleep/quit (never used for delete/trash, Terminal/Settings, or non-media files).
+- Risky publishing steps highlight the target for `0.6s` and require strict **Touch ID**, with optional `Once` / `1m` / `15m` / `1h` / `Custom` publishing grace on the HUD or menu bar (`Publish Grace (Touch ID)`) scoped strictly to the target app PID and auto-revoked on screen lock/sleep/quit (never used for delete/trash, Terminal/Settings, or non-media files).

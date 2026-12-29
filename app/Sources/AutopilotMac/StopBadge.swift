@@ -5,7 +5,9 @@ import Carbon.HIToolbox
 /// NSHostingView for transparent HUD panels:
 /// 1) Ignores mouse clicks inside outer shadow-bleed margins (`hitInsets`) so shadows never block apps underneath.
 /// 2) Notifies `onLayoutSizeChange` on the exact frame SwiftUI updates intrinsic content size (zero stale/clipped panel frames).
-final class HUDHostingView<Content: View>: NSHostingView<Content> {
+protocol HitPadded { var hitInsets: NSEdgeInsets { get } }
+
+final class HUDHostingView<Content: View>: NSHostingView<Content>, HitPadded {
     var hitInsets = NSEdgeInsets()
     var onLayoutSizeChange: ((CGSize) -> Void)?
     private var lastReportedSize: CGSize = .zero
@@ -160,6 +162,9 @@ struct StopBadgeView: View {
                         .frame(width: isAnswer ? 470 : (wrapsTitle ? 420 : nil), alignment: .leading)
                         .fixedSize(horizontal: !isAnswer && !wrapsTitle, vertical: true)
                 }
+                if !agent.questionHint.isEmpty && !agent.stopped {
+                    Text(agent.questionHint).font(.system(size: 11, weight: .medium)).foregroundStyle(.orange).lineLimit(2)
+                }
             }
             if !agent.stopped {
                 if agent.voice.isConfirm {
@@ -169,7 +174,7 @@ struct StopBadgeView: View {
                     pill("Now  ⏎", .green) { VoiceController.shared.countdownNow() }
                     pill("Cancel  Esc", .gray) { VoiceController.shared.cancelCountdown() }
                 } else if case .agentStep = agent.voice {
-                    pill("Click  ⏎", .green) { AgentLoop.shared.confirm() }
+                    pill((AgentLoop.shared.isCountingDown ? "Now" : (AgentLoop.shared.isPaused ? "Resume" : "Click")) + "  ⏎", .green) { AgentLoop.shared.confirm() }
                     pill("Stop  Esc", .red) { agent.stop() }
                 } else if case .suggest = agent.voice {
                     pill("Cancel  Esc", .gray) { agent.voice = .idle }
@@ -186,23 +191,23 @@ struct StopBadgeView: View {
                     EmptyView()
                 } else {
                     if agent.touchIDPromptActive {
-                        pill("1 раз", !customGraceSelected && agent.touchIDGraceChoice == 0 ? .blue : .secondary) {
+                        pill("Once", !customGraceSelected && agent.touchIDGraceChoice == 0 ? .blue : .secondary) {
                             customGraceSelected = false
                             agent.touchIDGraceChoice = 0
                         }
-                        pill("1м", !customGraceSelected && agent.touchIDGraceChoice == 60 ? .blue : .secondary) {
+                        pill("1m", !customGraceSelected && agent.touchIDGraceChoice == 60 ? .blue : .secondary) {
                             customGraceSelected = false
                             agent.touchIDGraceChoice = 60
                         }
-                        pill("15м", !customGraceSelected && agent.touchIDGraceChoice == 900 ? .blue : .secondary) {
+                        pill("15m", !customGraceSelected && agent.touchIDGraceChoice == 900 ? .blue : .secondary) {
                             customGraceSelected = false
                             agent.touchIDGraceChoice = 900
                         }
-                        pill("1ч", !customGraceSelected && agent.touchIDGraceChoice == 3600 ? .blue : .secondary) {
+                        pill("1h", !customGraceSelected && agent.touchIDGraceChoice == 3600 ? .blue : .secondary) {
                             customGraceSelected = false
                             agent.touchIDGraceChoice = 3600
                         }
-                        pill("Своё \(Biometric.formattedGrace(agent.customTouchIDGraceSeconds))", customGraceSelected ? .blue : .secondary) {
+                        pill("Custom \(Biometric.formattedGrace(agent.customTouchIDGraceSeconds))", customGraceSelected ? .blue : .secondary) {
                             customGraceSelected = true
                             agent.touchIDGraceChoice = agent.customTouchIDGraceSeconds
                         }
@@ -363,7 +368,34 @@ final class StopBadge {
         }
     }
 
+    private var holds = 0   // posted actions in progress: the plate stays where it is
+
+    static func inTheWay(_ plate: CGRect?, of points: [CGPoint]) -> Bool {
+        guard let r = plate else { return true }
+        return points.contains { r.contains($0) }
+    }
+
+    /// The plate follows the orb and can sit on the very spot an action needs. While the agent posts, it stays put
+    /// and, only if it covers one of `points` (Quartz), lets events through. Call the result once posted.
+    func makeWay(for points: [CGPoint]) -> () -> Void {
+        guard let p = panel else { return {} }
+        holds += 1
+        let plate = frame.map { CGRect(origin: OwnUI.quartz(CGPoint(x: $0.minX, y: $0.maxY)), size: $0.size) }
+        if Self.inTheWay(plate, of: points) { p.ignoresMouseEvents = true }
+        return { [weak self] in
+            // posted events are delivered a moment after posting
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                guard let self = self else { return }
+                self.holds -= 1
+                guard self.holds == 0 else { return }
+                p.ignoresMouseEvents = false
+                if p.isVisible { self.place(p, resize: true) }
+            }
+        }
+    }
+
     private func place(_ p: NSPanel, resize: Bool = true) {
+        guard holds == 0 || !p.isVisible else { return }
         guard let s = NSScreen.active ?? NSScreen.main else { return }
         let pad = StopBadgeView.shadowPad
         if resize, let host = hostView {
@@ -412,7 +444,7 @@ struct HintBarView: View {
         case .answer: return [(["⏎"], "close"), ([talk], "reply")]
         case .countdown: return [(["⏎"], "do it now"), (["Esc"], "cancel")]
         case .step(_, let real): return real ? [(["⏎"], "click"), (["Esc"], "stop")] : [(["⏎"], "next"), (["Esc"], "stop"), agent.dialogue ? (["● listening"], "say yes") : ([talk], "say yes")]
-        case .agentStep: return [(["⏎"], "click"), (["Esc"], "stop")]
+        case .agentStep: return [(["⏎"], AgentLoop.shared.isPaused ? "resume" : "click"), (["Esc"], "stop")]
         case .agentThinking: return [(["Esc"], "cancel")]
         case .recording: return [([stop], "stop")]
         case .message: return []
@@ -815,18 +847,18 @@ struct AccessGateView: View {
             let apps = agent.runningTileApps(ensuring: prompt.appName)
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Разрешить Autopilot доступ к программе")
+                    Text("Allow Autopilot to access this app")
                         .font(.system(size: 15, weight: .semibold))
                     if prompt.isDefaultApp && prompt.totalSeconds > 0 {
-                        Text("По умолчанию «\(prompt.appName)» · продолжение через \(prompt.remainingSeconds)с")
+                        Text("Default “\(prompt.appName)” · continues in \(prompt.remainingSeconds)s")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     } else if prompt.totalSeconds > 0 {
-                        Text("Запрос доступа к «\(prompt.appName)» · подтвердите Touch ID (\(prompt.remainingSeconds)с)")
+                        Text("Access to “\(prompt.appName)” requested · confirm with Touch ID (\(prompt.remainingSeconds)s)")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Выбрано «\(prompt.appName)» · подтвердите Touch ID")
+                        Text("Selected “\(prompt.appName)” · confirm with Touch ID")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
@@ -850,11 +882,11 @@ struct AccessGateView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     let isCustom = ![0, 60, 900, 3600].contains(prompt.graceSeconds) || customAccessGraceSelected
                     HStack(spacing: 6) {
-                        Label("Touch ID окно:", systemImage: "touchid")
+                        Label("Touch ID window:", systemImage: "touchid")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        ForEach([(0, "1 раз"), (60, "1м"), (900, "15м"), (3600, "1ч")], id: \.0) { secs, label in
+                        ForEach([(0, "Once"), (60, "1m"), (900, "15m"), (3600, "1h")], id: \.0) { secs, label in
                             let selected = !isCustom && prompt.graceSeconds == secs
                             Button {
                                 customAccessGraceSelected = false
@@ -871,7 +903,7 @@ struct AccessGateView: View {
                             customAccessGraceSelected = true
                             agent.accessPrompt?.graceSeconds = agent.customTouchIDGraceSeconds
                         } label: {
-                            Text("Своё \(Biometric.formattedGrace(agent.customTouchIDGraceSeconds))")
+                            Text("Custom \(Biometric.formattedGrace(agent.customTouchIDGraceSeconds))")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .padding(.horizontal, 9).padding(.vertical, 4)
                                 .background(Capsule().fill(isCustom ? Color.blue : Color.primary.opacity(0.10)))
@@ -880,7 +912,7 @@ struct AccessGateView: View {
                     }
                     if isCustom {
                         HStack(spacing: 8) {
-                            Text("1м")
+                            Text("1m")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                             Slider(
@@ -895,7 +927,7 @@ struct AccessGateView: View {
                                 in: 1...Double(AgentModel.maxCustomTouchIDGraceMinutes),
                                 step: 1
                             )
-                            Text("5ч")
+                            Text("5h")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                             Stepper("", value: Binding(
@@ -912,7 +944,7 @@ struct AccessGateView: View {
                 }
 
                 if !AgentModel.matchesAppName(prompt.appName, agent.defaultAllowedApp) {
-                    Toggle("Сделать «\(prompt.appName)» программой по умолчанию", isOn: Binding(
+                    Toggle("Make “\(prompt.appName)” the default app", isOn: Binding(
                         get: { agent.accessPrompt?.makeDefault ?? false },
                         set: { agent.accessPrompt?.makeDefault = $0 }
                     ))
@@ -920,15 +952,15 @@ struct AccessGateView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Отмена  Esc") {
+                    Button("Cancel  Esc") {
                         agent.denyAccessPrompt(reason: "Access cancelled by user.")
                     }
-                    Button("Окно…") {
+                    Button("Window…") {
                         agent.openWindowPickerFromAccessPrompt()
                     }
                     Spacer()
                     if prompt.isDefaultApp && prompt.totalSeconds > 0 && prompt.graceSeconds == 0 {
-                        Button("Разрешить  ⏎") {
+                        Button("Allow  ⏎") {
                             agent.approveAccessPrompt(auto: false)
                         }
                         .buttonStyle(.borderedProminent)
@@ -937,7 +969,7 @@ struct AccessGateView: View {
                         Button {
                             agent.approveAccessPrompt(auto: false, requireTouchID: true)
                         } label: {
-                            Label("Подтвердить Touch ID", systemImage: "touchid")
+                            Label("Confirm with Touch ID", systemImage: "touchid")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.blue)

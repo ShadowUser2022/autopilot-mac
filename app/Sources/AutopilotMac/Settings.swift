@@ -382,7 +382,7 @@ struct SettingsView: View {
                         .labelsHidden().toggleStyle(.switch)
                 }
                 SettingRow(symbol: "timer", title: "Custom Touch ID grace (max 5h)",
-                           subtitle: "Default duration for the «Своё» option in Touch ID prompts & menu (\(Biometric.formattedGrace(agent.customTouchIDGraceSeconds)))") {
+                           subtitle: "Default duration for the “Custom” option in Touch ID prompts & menu (\(Biometric.formattedGrace(agent.customTouchIDGraceSeconds)))") {
                     HStack(spacing: 8) {
                         Text(Biometric.formattedGrace(agent.customTouchIDGraceSeconds))
                             .font(.system(size: 12.5, weight: .semibold).monospacedDigit())

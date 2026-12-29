@@ -182,6 +182,24 @@ final class WhisperServer {
     }
 }
 
+/// Short spoken notices (the resume countdown). Silent while the microphone is in use.
+enum Speaker {
+    private static let synth = AVSpeechSynthesizer()
+    private static var used = false   // no speech engine is created just to stop it
+
+    static func say(_ text: String) {
+        guard !VoiceController.shared.isCapturing else { return }
+        used = true
+        synth.stopSpeaking(at: .immediate)
+        let u = AVSpeechUtterance(string: text)
+        u.voice = AVSpeechSynthesisVoice(language: "en-US")
+        synth.speak(u)
+    }
+
+    static var isSpeaking: Bool { used && synth.isSpeaking }
+    static func stop() { if used { synth.stopSpeaking(at: .immediate) } }
+}
+
 enum VoiceState: Equatable {
     case idle, listening, thinking
     case confirm(app: String, heard: String)
@@ -243,7 +261,18 @@ final class VoiceController {
                            "нотатки": "Notes", "заметки": "Notes", "календар": "Calendar", "календарь": "Calendar",
                            "термінал": "Terminal", "терминал": "Terminal", "налаштування": "System Settings", "настройки": "System Settings"]
 
+    private var interjecting = false   // this recording, or its transcription, is a word to the running task
+    /// The microphone is on, or what was said to a running task is still being recognised.
+    var isCapturing: Bool { recorder != nil || interjecting }
+    private var transcribing = false
+    /// The user is saying a command (not answering a question on screen): recording it, or still recognising it.
+    var isTalking: Bool { interjecting || ((recorder != nil || transcribing) && pending == nil) }
+    /// A task is starting mid-sentence: the words go to it, and it waits until they are recognised.
+    func claimForTask() { if isTalking { interjecting = true } }
+
     private func newRequest() {
+        interjecting = false
+        transcribing = false
         generation += 1
         request.cancel()
         request = CancelToken()
@@ -295,7 +324,7 @@ final class VoiceController {
 
     /// Tap mode: one tap starts, the next tap (or 1.2 s of silence after you spoke) sends.
     func talkToggle() {
-        if agent.voice == .listening || dialogueRecording { talkUp() } else { startListening(auto: true) }
+        if recorder != nil { talkUp() } else { startListening(auto: true) }
     }
 
     private func authorizedMic(silent: Bool) -> Bool {
@@ -331,7 +360,13 @@ final class VoiceController {
 
     private func startListening(auto: Bool) {
         if agent.stopped { return say("Stopped. Press Resume first.") }
-        guard authorizedMic(silent: false) else { return }
+        Speaker.stop()                                  // our own speech is never recorded
+        let toTask = AgentLoop.shared.holdForUser()     // a running task pauses before anything else
+        guard authorizedMic(silent: true) else {
+            if toTask { AgentLoop.shared.interjectionEnded() }
+            _ = authorizedMic(silent: false)
+            return
+        }
         // A question is on screen (open X? / suggestions / dry-run step): this recording is the spoken ANSWER.
         // Real clicks are excluded: those need the keyboard.
         var realStep = false
@@ -339,16 +374,21 @@ final class VoiceController {
         cancelCountdown()
         endDialogue()
         newRequest()                       // after cancelCountdown: its "answer without looking" must not come back
-        if !realStep, agent.voice.isConfirm || agent.voice.isSuggest || agent.voice.isDryStep { pending = agent.voice } else { pending = nil }
+        if !toTask, !realStep, agent.voice.isConfirm || agent.voice.isSuggest || agent.voice.isDryStep { pending = agent.voice } else { pending = nil }
         cancelPending()
-        guard let r = makeRecorder() else { return say("Could not start the microphone.") }
+        guard let r = makeRecorder() else {
+            if toTask { AgentLoop.shared.interjectionEnded() }
+            return say("Could not start the microphone.")
+        }
         recorder = r
+        interjecting = toTask
         agent.voice = .listening
         if auto { startMeter(maxWait: 6) }
     }
 
     func talkUp() {
-        guard (agent.voice == .listening || dialogueRecording), let r = recorder else { return }
+        // Whatever is on screen by now, a running recorder is stopped and what it heard is used.
+        guard let r = recorder else { return }
         let url = r.url
         meterTimer?.invalidate(); meterTimer = nil
         let wasDialogue = dialogueRecording
@@ -358,9 +398,11 @@ final class VoiceController {
         if Date().timeIntervalSince(started ?? Date()) < minDur {
             discardRecording()
             if wasDialogue { pending = nil; return }
+            if interjecting { return endInterjection("Too short") }
             return say("Too short. Speak, then pause.")
         }
         r.stop(); recorder = nil
+        transcribing = true
         agent.voice = .thinking
         background({ () -> (String?, Double) in
             defer { try? FileManager.default.removeItem(at: url) }
@@ -368,9 +410,29 @@ final class VoiceController {
             let text = self.transcribe(url, isAnswer: isAnswer)
             return (text, Date().timeIntervalSince(t0))
         }) { text, seconds in
+            self.transcribing = false
             self.tVoice = seconds
-            if self.pending != nil { self.handleAnswer(text) } else { self.handle(text) }
+            if self.pending != nil { return self.handleAnswer(text) }
+            guard self.interjecting || AgentLoop.shared.isActive else { return self.handle(text) }
+            // Said to a running task: it gets the words, whatever wrote on the plate meanwhile.
+            guard let t = text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return self.endInterjection("Did not catch that") }
+            self.interjecting = false
+            self.agent.voice = .thinking
+            self.handle(t)
         }
+    }
+
+    /// Nothing usable was said to the running task.
+    private func endInterjection(_ note: String) {
+        interjecting = false
+        agent.voice = .idle
+        AgentLoop.shared.interjectionEnded(note)
+    }
+
+    /// Esc while listening or thinking.
+    func cancelListening() {
+        cancelAll()
+        AgentLoop.shared.interjectionEnded()
     }
 
     /// Watches the microphone level: stops by itself ~1.2 s after you finished speaking.
@@ -396,13 +458,16 @@ final class VoiceController {
     private func noSpeech() {
         let wasDialogue = dialogueRecording
         discardRecording(); dialogueRecording = false; agent.dialogue = false
-        if wasDialogue { pending = nil } else { say("Did not hear anything.", seconds: 2) }
+        if wasDialogue { pending = nil }
+        else if interjecting { endInterjection("Did not hear anything") }
+        else { say("Did not hear anything.", seconds: 2) }
     }
 
     // MARK: dialogue window: after a question appears, listen ~10 s for "yes / no / 1-2-3" without any key
     func voiceChanged(_ v: VoiceState) {
         let isQ = v.isConfirm || v.isSuggest || v.isDryStep
-        if isQ && !wasQuestion && agent.tapMode && agent.dialogueWindow && agent.inputMode != 2 && !agent.stopped {
+        if !isQ && v != .listening && v != .thinking && !agent.questionHint.isEmpty { agent.questionHint = "" }
+        if isQ && !wasQuestion && unclearReplies < Self.maxUnclearReplies && agent.tapMode && agent.dialogueWindow && agent.inputMode != 2 && !agent.stopped {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.startDialogue() }
         }
         if !isQ && dialogueRecording { endDialogue() }
@@ -431,53 +496,93 @@ final class VoiceController {
     private var countdownAction: (() -> Void)?
     private var countdownCancel: (() -> Void)?
 
+    enum SpokenReply: Equatable { case yes, no, unclear }
+    private static let refusalWords: Set<String> = ["no", "nope", "nah", "not", "cancel", "stop", "wait", "dont", "never", "нет", "не", "ні", "отмена", "отмени", "стоп", "подожди", "скасувати", "скасуй", "відміна", "зачекай"]
+    // longest first: "please do it" before "please do", and that before the filler "please"
+    private static let yesPhrases: [[String]] = ["all right", "go ahead", "do it", "please do it", "please do", "yes", "yeah", "yep", "yup", "yea", "ya", "ok", "okay", "sure", "alright", "confirm", "go", "да", "ага", "давай", "так", "добре", "ок", "окей", "угу", "делай", "роби"].map { $0.components(separatedBy: " ") }
+    private static let fillerPhrases: [[String]] = ["будь ласка", "please", "пожалуйста"].map { $0.components(separatedBy: " ") }
+
+    static func spokenWords(_ text: String) -> [String] {
+        text.lowercased().replacingOccurrences(of: "['’]", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "[^\\p{L}\\p{N} ]", with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
+    /// Yes only when every word is affirmative or a filler; a refusal anywhere wins: "okay, cancel" starts nothing.
+    static func spokenReply(_ words: [String]) -> SpokenReply {
+        if words.contains(where: refusalWords.contains) { return .no }
+        var rest = words[...], affirmed = false
+        while !rest.isEmpty {
+            if let p = yesPhrases.first(where: { rest.starts(with: $0) }) { affirmed = true; rest = rest.dropFirst(p.count) }
+            else if let f = fillerPhrases.first(where: { rest.starts(with: $0) }) { rest = rest.dropFirst(f.count) }
+            else { return .unclear }
+        }
+        return affirmed ? .yes : .unclear
+    }
+
+    /// A word to a running task that only means "stop": "Stop.", "stop it please".
+    static func isStopCommand(_ text: String) -> Bool {
+        let stop: Set<String> = ["stop", "cancel", "halt", "abort", "стоп", "стой", "остановись", "отмена", "отмени", "зупини", "зупинись", "стій"]
+        // words that may surround it without asking for anything else: "No, stop", "OK stop the task", "stop, wait"
+        let extra: Set<String> = ["it", "that", "this", "the", "task", "everything", "all", "now", "please", "just", "no", "yes", "ok", "okay", "wait",
+                                  "пожалуйста", "будь", "ласка", "нет", "не", "ні", "да", "так", "ок", "окей", "подожди", "зачекай",
+                                  "задачу", "задание", "завдання", "всё", "все", "это", "це"]
+        let words = spokenWords(text)
+        return words.contains(where: stop.contains) && words.allSatisfy { stop.contains($0) || extra.contains($0) }
+    }
+
+    static func isContinueCommand(_ text: String) -> Bool {
+        ["continue", "resume", "go on", "продолжай", "продовжуй"].contains(spokenWords(text).filter { $0 != "please" }.joined(separator: " "))
+    }
+
+    private static let maxUnclearReplies = 2
+    private var unclearReplies = 0
+
+    /// Says why nothing happened under the question, which stays up together with its ⏎ and Esc keys.
+    private func reask(_ q: VoiceState, _ message: String) {
+        pending = nil
+        agent.voice = q
+        agent.questionHint = message
+    }
+
+    /// A new question starts with a clean count: replies to the previous one do not carry over.
+    func newQuestion() {
+        unclearReplies = 0
+        agent.questionHint = ""
+    }
+
     private func handleAnswer(_ text: String?) {
         guard agent.voice == .thinking, let q = pending else { return }
-        let words = (text ?? "").lowercased().replacingOccurrences(of: "[^\\p{L}\\p{N} ]", with: " ", options: .regularExpression)
-            .split(separator: " ").map(String.init)
-        let phrase = words.joined(separator: " ")
-        let yes: Set<String> = ["yes", "yeah", "yep", "yup", "ok", "okay", "sure", "alright", "all right", "confirm", "do it", "go", "да", "ага", "давай", "так", "добре", "ок", "окей", "угу", "делай", "роби"]
-        let no: Set<String> = ["no", "nope", "cancel", "stop", "нет", "не", "ні", "отмена", "стоп", "скасувати", "не надо", "не треба"]
-        let numbers: [String: Int] = ["1": 0, "one": 0, "1st": 0, "first": 0, "один": 0, "перший": 0, "первый": 0, "2": 1, "two": 1, "2nd": 1, "second": 1, "два": 1, "другий": 1, "второй": 1,
-                                      "3": 2, "three": 2, "3rd": 2, "third": 2, "три": 2, "третій": 2, "третий": 2]
-        // short natural replies count too: "yes please", "yeah do it", "no thanks", "okay open it" (max 4 words, first word decides)
-        let strongYes: Set<String> = ["yes", "yeah", "yep", "yup", "yea", "ya", "sure", "okay", "ok", "да", "ага", "ок", "так"]
-        let strongNo: Set<String> = ["no", "nope", "nah", "cancel", "don't", "dont", "нет", "ні"]
-        let first = words.first ?? ""
-        let isNo = no.contains(phrase) || (words.count <= 4 && strongNo.contains(first)) || phrase.hasPrefix("never mind")
-        let isYes = !isNo && (yes.contains(phrase) || (words.count <= 4 && strongYes.contains(first)) || phrase.hasPrefix("go ahead") || phrase.hasPrefix("do it") || phrase.hasPrefix("please do"))
-        if phrase.isEmpty {
-            say("I did not hear a reply. Say yes or no, or press Enter / Esc.", seconds: 2.2)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.3) { [weak self] in
-                guard let self = self, case .message = self.agent.voice else { return }
-                self.pending = nil; self.agent.voice = q
-            }
-            return
-        }
-        if isNo { pending = nil; return agent.voice = .idle }
-        if isYes {
-            if case .confirmTask = q { pending = nil; agent.voice = q; return say("Running a task needs the keyboard: press Enter.", seconds: 3, restore: q) }
+        let words = Self.spokenWords(text ?? "")
+        let reply = Self.spokenReply(words)
+        if reply == .no { pending = nil; unclearReplies = 0; return agent.voice = .idle }
+        // After two unclear replies only the keyboard answers.
+        if unclearReplies >= Self.maxUnclearReplies { return reask(q, "Press Enter for yes, Esc for no.") }
+        if reply == .yes {
+            unclearReplies = 0
+            if case .confirmTask = q { return reask(q, "Running a task needs the keyboard: press Enter.") }
             pending = nil; agent.voice = q
             switch q {
             case .suggest(let items):
                 if agent.planGoal != nil { return startCountdown("Approve the whole plan", then: { [weak self] in self?.approveAll(viaVoice: true) }) }
-                guard let f = items.first, f.risk.allowsVoice else { return say("That needs the keyboard: press 1.", seconds: 3, restore: q) }
+                guard let f = items.first, f.risk.allowsVoice else { return reask(q, "That needs the keyboard: press 1.") }
                 return startCountdown(f.label) { [weak self] in self?.choose(0, viaVoice: true) }
             case .step: return startCountdown("Next step") { TaskRunner.shared.confirmStep() }
             default: return startCountdown(describe(q)) { [weak self] in self?.confirmYes() }
             }
         }
+        let numbers: [String: Int] = ["1": 0, "one": 0, "1st": 0, "first": 0, "один": 0, "перший": 0, "первый": 0, "2": 1, "two": 1, "2nd": 1, "second": 1, "два": 1, "другий": 1, "второй": 1,
+                                      "3": 2, "three": 2, "3rd": 2, "third": 2, "три": 2, "третій": 2, "третий": 2]
+        let phrase = words.filter { !["please", "пожалуйста"].contains($0) }.joined(separator: " ")
         if let n = numbers[phrase], case .suggest(let items) = q, items.indices.contains(n) {
+            unclearReplies = 0
             pending = nil; agent.voice = q
-            guard items[n].risk.allowsVoice else { pending = nil; return say("“\(items[n].label)” needs the keyboard\(items[n].risk == .risky ? " and Touch ID" : ""): press \(n + 1).", seconds: 3, restore: q) }
+            guard items[n].risk.allowsVoice else { return reask(q, "“\(items[n].label)” needs the keyboard\(items[n].risk == .risky ? " and Touch ID" : ""): press \(n + 1).") }
             return startCountdown(items[n].label) { [weak self] in self?.choose(n, viaVoice: true) }
         }
-        // not clearly a yes/no: put the question back, nothing happens
-        say("Heard “\(phrase)”. Say yes or no (or press Enter / Esc).", seconds: 2.2)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.3) { [weak self] in
-            guard let self = self, case .message = self.agent.voice else { return }
-            self.pending = nil; self.agent.voice = q
-        }
+        // not clearly a yes or a no: nothing runs
+        unclearReplies += 1
+        reask(q, unclearReplies < Self.maxUnclearReplies ? "Yes or no?" : "Press Enter for yes, Esc for no.")
     }
 
     private func describe(_ q: VoiceState) -> String {
@@ -685,15 +790,15 @@ final class VoiceController {
         text = Lexicon.shared.apply(text)                          // your own corrections
         lastHeard = text
         agent.shot = nil
+        unclearReplies = 0
 
         // Live SkyDive steering if an agent loop is currently active
         if AgentLoop.shared.isActive {
-            let lower = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-            if ["stop", "cancel", "halt", "стоп", "отмена", "зупини"].contains(lower) {
+            if Self.isStopCommand(text) {
                 agent.stop()
                 return
             }
-            if ["continue", "resume", "go on", "продолжай", "продовжуй"].contains(lower) {
+            if Self.isContinueCommand(text) {
                 AgentLoop.shared.confirmByVoice()
                 return
             }
@@ -1266,6 +1371,7 @@ final class VoiceController {
 
     private func showSuggestions(_ items: [Suggestion], plan: String?) {
         agent.planGoal = plan      // set when the suggestions are a multi-step PLAN (shown in the centre window)
+        newQuestion()
         agent.voice = .suggest(items)
         let w = DispatchWorkItem { [weak self] in if case .suggest = self?.agent.voice { self?.agent.voice = .idle } }
         timeout = w; DispatchQueue.main.asyncAfter(deadline: .now() + 45, execute: w)
@@ -1451,6 +1557,7 @@ final class VoiceController {
     }
 
     private func ask(_ s: VoiceState) {
+        newQuestion()
         agent.voice = s
         let w = DispatchWorkItem { [weak self] in
             switch self?.agent.voice { case .confirm?, .confirmTask?, .confirmPath?, .confirmReveal?, .confirmQuit?, .confirmURL?: self?.agent.voice = .idle; default: break }
@@ -1561,17 +1668,10 @@ final class VoiceController {
     }
 
     /// Used by Stop: drop recording / pending question at once.
-    func cancelAll() { newRequest(); meterTimer?.invalidate(); meterTimer = nil; dialogueRecording = false; agent.dialogue = false; countdownTimer?.invalidate(); countdownTimer = nil; countdownAction = nil; countdownCancel = nil; pending = nil; cancelPending(); TaskRunner.shared.cancelAll(); agent.voice = .idle }
+    func cancelAll() { newRequest(); meterTimer?.invalidate(); meterTimer = nil; dialogueRecording = false; agent.dialogue = false; countdownTimer?.invalidate(); countdownTimer = nil; countdownAction = nil; countdownCancel = nil; pending = nil; newQuestion(); cancelPending(); TaskRunner.shared.cancelAll(); agent.voice = .idle }
 
     private func cancelPending() {
         timeout?.cancel(); discardRecording()
-    }
-
-    func say(_ m: String, seconds: Double = 3, restore: VoiceState) {
-        say(m, seconds: seconds)
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds + 0.05) { [weak self] in
-            if case .message = self?.agent.voice { self?.agent.voice = restore }
-        }
     }
 
     func say(_ m: String, seconds: Double = 3) {

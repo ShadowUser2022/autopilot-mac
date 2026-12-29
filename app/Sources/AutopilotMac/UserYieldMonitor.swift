@@ -21,10 +21,30 @@ final class UserYieldMonitor {
         accumulatedDist = 0
         windowStart = Date()
         onYieldCallback = onYield
-        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] ev in
+        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged,
+                                                              .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]) { [weak self] ev in
             self?.handleEvent(ev)
         }
     }
+
+    /// True when the user has not touched the mouse or keyboard for `seconds`. The agent's own events do not count.
+    func userIdle(for seconds: TimeInterval) -> Bool {
+        if NSEvent.pressedMouseButtons != 0 { return false }
+        let types: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .leftMouseDown, .rightMouseDown,
+                                    .otherMouseDown, .scrollWheel, .keyDown, .flagsChanged]
+        return types.allSatisfy { type in
+            let age = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: type)
+            return age >= seconds || Date().addingTimeInterval(-age) <= ActionRunner.lastSyntheticAt.addingTimeInterval(0.2)
+        }
+    }
+
+    /// Did the user press a key after `date`? (Called while the agent itself is not typing.)
+    func keyPressed(since date: Date) -> Bool {
+        Date().addingTimeInterval(-CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)) > date
+    }
+
+    /// Pause as if the user had moved the mouse: the agent is about to need the real pointer.
+    func markYielded() { isYielded = true }
 
     func clearYield() {
         isYielded = false
@@ -51,6 +71,12 @@ final class UserYieldMonitor {
         if Date().timeIntervalSince(ActionRunner.lastSyntheticAt) < 0.16 { return }
         if let cg = ev.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == ActionRunner.syntheticTag { return }
 
+        // A click or a scroll is the user taking the mouse, however little the pointer moved.
+        if [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel].contains(ev.type) {
+            if ev.type == .scrollWheel && Date().timeIntervalSince(ActionRunner.lastSyntheticScrollAt) < 0.3 { return }
+            return takeOver()
+        }
+
         let loc = NSEvent.mouseLocation
         let now = Date()
         if now.timeIntervalSince(windowStart) > 0.45 {
@@ -64,10 +90,12 @@ final class UserYieldMonitor {
         }
         lastPoint = loc
 
-        if accumulatedDist > 42 {
-            isYielded = true
-            let cb = onYieldCallback
-            DispatchQueue.main.async { cb?() }
-        }
+        if accumulatedDist > 42 { takeOver() }
+    }
+
+    private func takeOver() {
+        isYielded = true
+        let cb = onYieldCallback
+        DispatchQueue.main.async { cb?() }
     }
 }

@@ -291,6 +291,13 @@ enum Guard {
         }
     }
 
+    /// A press at raw coordinates with no element name under it (a drag's destination is always raw).
+    static func isUnnamedPress(_ action: AgentAction, targetLabel: String, dropLabel: String) -> Bool {
+        let presses = [ActionKind.click, .doubleClick, .rightClick, .drag, .type].contains(action.kind)
+        return (action.pick == nil && action.point != nil && presses && targetLabel.isEmpty)
+            || (action.kind == .drag && dropLabel.isEmpty)
+    }
+
     /// `controlNames`: what `controlName` returned for the things this action presses; nil judges `targetLabel`.
     static func classifyAction(
         _ action: AgentAction,
@@ -695,10 +702,10 @@ enum Biometric {
             let totalMin = (s + 59) / 60
             let h = totalMin / 60
             let m = totalMin % 60
-            return m == 0 ? "\(h)ч" : "\(h)ч \(m)м"
+            return m == 0 ? "\(h)h" : "\(h)h \(m)m"
         }
-        if s >= 60 { return "\((s + 59) / 60)м" }
-        return "\(s)с"
+        if s >= 60 { return "\((s + 59) / 60)m" }
+        return "\(s)s"
     }
 
     static func installSafetyObservers() {

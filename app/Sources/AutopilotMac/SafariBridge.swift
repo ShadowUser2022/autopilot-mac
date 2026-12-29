@@ -30,6 +30,18 @@ final class SafariBridge {
     private let stateLock = NSLock()
     private var pinnedTab: PinnedTab?
     private var cachedOrder: [DOMItem] = []
+    /// An action found another element than the one observed: nothing was done, observe again.
+    static let staleError = "Safari element changed before the action"
+
+    /// The one way an element is named: the collector and the check before an action must agree.
+    private static let elementNameJS = """
+    function apName(el) {
+      var isPwd = (el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'password')
+        || (el.getAttribute('autocomplete') || '').toLowerCase().indexOf('password') !== -1;
+      var named = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
+      return (named || el.innerText || (isPwd ? 'Password' : (el.value || ''))).trim().replace(/\\s+/g, ' ').slice(0, 80);
+    }
+    """
 
     private init() {}
 
@@ -243,6 +255,10 @@ final class SafariBridge {
         app: NSRunningApplication,
         enforceTaskPin: Bool
     ) -> (items: [DOMItem], windowTitle: String, iframeRects: [CGRect], error: String?)? {
+        // Whatever happens below, the previous observation's elements are no longer current.
+        stateLock.lock()
+        cachedOrder = []
+        stateLock.unlock()
         let preferredWID = ScopeLock.shared.current?.windowID
         let axState = hasNativeSheetOrMinimized(safariPID: app.processIdentifier, preferredWindowID: preferredWID)
         if axState.hasSheet {
@@ -260,7 +276,7 @@ final class SafariBridge {
             return nil // Protect login/verify/payment pages with read-only AX + Guard instead of synthetic JS.
         }
 
-        let (rawJSON, jsErr) = doJavaScript(Self.collectorJS, inTab: pin)
+        let (rawJSON, jsErr) = doJavaScript(Self.collectorJS(pass: String(UUID().uuidString.prefix(8))), inTab: pin)
         guard let jsonStr = rawJSON, jsErr == nil,
               let data = jsonStr.data(using: .utf8),
               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -349,6 +365,8 @@ final class SafariBridge {
               var uid = \(Self.jsonLiteral(item.uid));
               var expectedTag = \(Self.jsonLiteral(item.tag));
               var expectedLabel = \(Self.jsonLiteral(item.label));
+              var expectedRole = \(Self.jsonLiteral(item.axRole));
+              \(Self.elementNameJS)
               var isDouble = \(action.kind == .doubleClick ? "true" : "false");
               function findByUID(root) {
                 if (!root) return null;
@@ -378,14 +396,7 @@ final class SafariBridge {
               if (el.disabled || (el.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return JSON.stringify({ok:false, reason:'disabled'});
               if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'file') return JSON.stringify({ok:false, isFile:true});
               if (el.tagName !== expectedTag) return JSON.stringify({ok:false, reason:'tag_changed'});
-              var curLabel = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('title') || '').trim().replace(/\\s+/g, ' ');
-              if (expectedLabel && curLabel) {
-                var a = expectedLabel.toLowerCase().slice(0, 16);
-                var b = curLabel.toLowerCase();
-                if (b.indexOf(a) === -1 && a.indexOf(b.slice(0, 16)) === -1) {
-                  return JSON.stringify({ok:false, reason:'label_changed'});
-                }
-              }
+              if ((apName(el) || expectedRole) !== expectedLabel) return JSON.stringify({ok:false, reason:'label_changed'});
               var beforeSig = domSig() + '|' + (el.getAttribute('aria-expanded')||'') + '|' + (el.getAttribute('aria-checked')||'') + '|' + (el.getAttribute('aria-selected')||'') + '|' + (!!el.disabled);
               el.scrollIntoView({block:'nearest', inline:'nearest'});
               try { el.focus({preventScroll:true}); } catch(e) {}
@@ -418,7 +429,8 @@ final class SafariBridge {
                 if reason == "disabled" {
                     return (false, false, "Target control “\(item.label)” is currently disabled on the page.")
                 }
-                return (false, false, "Safari element changed before click (\(reason)).")
+                if reason == "password" { return (false, false, "Safari password fields are not touched.") }
+                return (false, false, "\(Self.staleError) (\(reason)).")
             }
 
             // Protection #2: check that the DOM changed. No change is reported as unverified, never pressed again.
@@ -455,6 +467,10 @@ final class SafariBridge {
             (function(){
               var uid = \(Self.jsonLiteral(item.uid));
               var txt = \(Self.jsonLiteral(action.text));
+              var expectedTag = \(Self.jsonLiteral(item.tag));
+              var expectedLabel = \(Self.jsonLiteral(item.label));
+              var expectedRole = \(Self.jsonLiteral(item.axRole));
+              \(Self.elementNameJS)
               function findByUID(root) {
                 if (!root) return null;
                 var d = root.querySelector ? root.querySelector('[data-ap-uid="' + uid + '"]') : null;
@@ -469,6 +485,8 @@ final class SafariBridge {
               if (!el) return JSON.stringify({ok:false, reason:'missing'});
               if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') return JSON.stringify({ok:false, reason:'password'});
               if (el.disabled || (el.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return JSON.stringify({ok:false, reason:'disabled'});
+              if (el.tagName !== expectedTag) return JSON.stringify({ok:false, reason:'tag_changed'});
+              if ((apName(el) || expectedRole) !== expectedLabel) return JSON.stringify({ok:false, reason:'label_changed'});
               el.scrollIntoView({block:'nearest', inline:'nearest'});
               try { el.focus({preventScroll:true}); } catch(e) {}
               if (el.isContentEditable) {
@@ -489,9 +507,13 @@ final class SafariBridge {
             let (raw, err) = doJavaScript(js, inTab: pin)
             guard let raw = raw, err == nil,
                   let data = raw.data(using: .utf8),
-                  let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (j["ok"] as? Bool) == true else {
+                  let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return (false, false, err ?? "Could not type into Safari element.")
+            }
+            guard (j["ok"] as? Bool) == true else {
+                let reason = j["reason"] as? String ?? ""
+                return (false, false, ["missing", "tag_changed", "label_changed"].contains(reason)
+                    ? "\(Self.staleError) (\(reason))." : "Could not type into Safari element.")
             }
             return (true, false, nil)
 
@@ -629,8 +651,18 @@ final class SafariBridge {
 
     // MARK: - Hardcoded Read-Only Collector JS
 
-    private static let collectorJS = """
+    private static func collectorJS(pass: String) -> String {
+        """
     (function(){
+      \(elementNameJS)
+      // marks from earlier observations must not answer for this one
+      function clearMarks(root) {
+        var old = root.querySelectorAll('[data-ap-uid]');
+        for (var i = 0; i < old.length; i++) old[i].removeAttribute('data-ap-uid');
+        var all = root.querySelectorAll('*');
+        for (var j = 0; j < all.length; j++) if (all[j].shadowRoot) clearMarks(all[j].shadowRoot);
+      }
+      clearMarks(document);
       var selector = 'button, a[href], input, textarea, select, summary, [role="button"], [role="link"], [role="tab"], [role="radio"], [role="checkbox"], [role="menuitem"], [role="option"], [role="switch"], [role="combobox"], [role="textbox"], [contenteditable="true"]';
       var out = [];
       var iframes = [];
@@ -675,11 +707,7 @@ final class SafariBridge {
           else if (roleAttr === 'checkbox' || roleAttr === 'switch') axRole = 'AXCheckBox';
 
           var named = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
-          var label = (
-            named ||
-            el.innerText ||
-            (isPwd ? 'Password' : (el.value || ''))
-          ).trim().replace(/\\s+/g, ' ').slice(0, 80);
+          var label = apName(el);
           // Text the user typed, or a field's value, is content; a button's value is its name.
           var isButtonInput = tag === 'INPUT' && (type === 'submit' || type === 'button' || type === 'reset');
           var fromValue = !named && !isPwd && !isButtonInput &&
@@ -687,7 +715,7 @@ final class SafariBridge {
 
           if (!label && axRole === 'AXButton') continue;
 
-          var uid = 'ap-' + (uidCounter++);
+          var uid = 'ap-\(pass)-' + (uidCounter++);
           el.setAttribute('data-ap-uid', uid);
           out.push({
             uid: uid,
@@ -727,4 +755,5 @@ final class SafariBridge {
       });
     })()
     """
+    }
 }

@@ -52,8 +52,12 @@ final class TextBar {
 
     func toggle() { panel == nil ? open() : close() }
 
+    var isOpen: Bool { panel != nil }
+
     func open() {
         guard panel == nil, !AgentModel.shared.stopped else { return }
+        // A running task pauses while you type.
+        if AgentLoop.shared.holdForUser() { AgentModel.shared.voice = .message("Paused while you type  ·  Esc closes") }
         let view = TextBarView(
             send: { [weak self] t in self?.close(); VoiceController.shared.submitText(t) },
             mic: { [weak self] in self?.close(); VoiceController.shared.talkToggle() },
@@ -82,5 +86,7 @@ final class TextBar {
         guard let p = panel else { return }
         panel = nil
         p.orderOut(nil)
+        // After whatever closed it (send, mic) has run: if nothing was asked of the task, it carries on.
+        DispatchQueue.main.async { AgentLoop.shared.interjectionEnded() }
     }
 }

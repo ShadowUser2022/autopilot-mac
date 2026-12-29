@@ -57,6 +57,7 @@ final class AgentModel: ObservableObject {
         }
     }
     @Published var dialogue = false             // listening for yes/no after a question (no key pressed)
+    @Published var questionHint = ""            // why a spoken reply did nothing, shown under the question
     @Published var dialogueFraction: Double = 1
     @Published var tapMode = UserDefaults.standard.object(forKey: "tapMode") as? Bool ?? true {          // tap once to talk (auto-stop) vs hold
         didSet { UserDefaults.standard.set(tapMode, forKey: "tapMode") }
@@ -494,11 +495,17 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    /// Bumped when an access request ends: a late Touch ID or app launch for an older one changes nothing.
+    private var accessGeneration = 0
+    private var accessTouchIDPending = false
+    private var accessLaunching = false   // approved, app still starting: a second Enter must not approve again
+
     func approveAccessPrompt(auto: Bool, requireTouchID: Bool = false) {
         let work = { [weak self] in
-            guard let self = self, let prompt = self.accessPrompt else { return }
+            guard let self = self, let prompt = self.accessPrompt, !self.accessTouchIDPending, !self.accessLaunching else { return }
             self.accessPromptTimer?.invalidate()
             self.accessPromptTimer = nil
+            let generation = self.accessGeneration
 
             func runningMatch(for targetName: String) -> NSRunningApplication? {
                 let running = NSWorkspace.shared.runningApplications.filter {
@@ -518,6 +525,8 @@ final class AgentModel: ObservableObject {
 
             func findOrLaunchAndLock(targetName: String, graceSec: Int, setAsDefault: Bool) {
                 func finishWithApp(_ app: NSRunningApplication) {
+                    self.accessLaunching = false
+                    self.accessGeneration += 1
                     _ = ScopeLock.shared.lockToPID(app.processIdentifier, preferWindow: false)
                     let finalName = app.localizedName ?? targetName
                     if setAsDefault {
@@ -540,6 +549,7 @@ final class AgentModel: ObservableObject {
                     waiters.forEach { $0(true, nil) }
                 }
 
+                self.accessLaunching = true
                 if let app = runningMatch(for: targetName) {
                     finishWithApp(app)
                     return
@@ -551,6 +561,7 @@ final class AgentModel: ObservableObject {
                 try? proc.run()
                 let deadline = Date().addingTimeInterval(3.5)
                 func poll() {
+                    guard generation == self.accessGeneration else { return }   // cancelled while launching
                     guard !self.stopped else {
                         self.denyAccessPrompt(reason: "Autopilot stopped.")
                         return
@@ -558,6 +569,8 @@ final class AgentModel: ObservableObject {
                     if let app = runningMatch(for: targetName) {
                         finishWithApp(app)
                     } else if Date() >= deadline {
+                        self.accessLaunching = false
+                        self.accessGeneration += 1
                         let waiters = self.accessPromptCompletions
                         self.accessPromptCompletions = []
                         self.accessPrompt = nil
@@ -575,8 +588,10 @@ final class AgentModel: ObservableObject {
             if prompt.isDefaultApp && !requireTouchID && prompt.graceSeconds == 0 && !prompt.isManualPicker && (prompt.totalSeconds > 0 || auto) {
                 findOrLaunchAndLock(targetName: prompt.appName, graceSec: 0, setAsDefault: false)   // already the default
             } else {
+                self.accessTouchIDPending = true
                 Biometric.require(reason: "allow Autopilot access to \(prompt.appName)") { [weak self] ok in
-                    guard let self = self else { return }
+                    guard let self = self, generation == self.accessGeneration else { return }
+                    self.accessTouchIDPending = false
                     if ok && !self.stopped {
                         findOrLaunchAndLock(targetName: prompt.appName, graceSec: prompt.graceSeconds, setAsDefault: prompt.makeDefault)
                     } else {
@@ -594,6 +609,12 @@ final class AgentModel: ObservableObject {
             guard let self = self else { return }
             self.accessPromptTimer?.invalidate()
             self.accessPromptTimer = nil
+            self.accessGeneration += 1
+            self.accessLaunching = false
+            if self.accessTouchIDPending {
+                self.accessTouchIDPending = false
+                Biometric.cancelActive()
+            }
             let waiters = self.accessPromptCompletions
             self.accessPromptCompletions = []
             if self.accessPrompt != nil {
@@ -620,7 +641,7 @@ final class AgentModel: ObservableObject {
             return
         }
         lastEscAt = now
-        if case .step = voice { stop() } else if case .agentStep = voice { stop() } else if case .agentThinking = voice { stop() } else if case .answer = voice { voice = .idle } else if case .suggest = voice { voice = .idle } else if case .countdown = voice { VoiceController.shared.cancelCountdown() } else if voice == .listening || voice == .thinking { VoiceController.shared.cancelAll() } else if voice.isConfirm { VoiceController.shared.confirmNo() }
+        if case .step = voice { stop() } else if case .agentStep = voice { stop() } else if case .agentThinking = voice { stop() } else if case .answer = voice { voice = .idle } else if case .suggest = voice { voice = .idle } else if case .countdown = voice { VoiceController.shared.cancelCountdown() } else if voice == .listening || voice == .thinking { VoiceController.shared.cancelListening() } else if voice.isConfirm { VoiceController.shared.confirmNo() }
         if !stopped {
             GlobalHotKeys.setKeys(enter: false, esc: true, digits: false)
             let w = DispatchWorkItem { [weak self] in
@@ -963,6 +984,8 @@ final class AgentModel: ObservableObject {
         cursor.move(to: CGPoint(x: w * 0.42, y: max(screen.frame.height * 0.28, 200)))
     }
     var cursorLivePoint: CGPoint? { cursor?.isVisible == true ? cursor?.livePoint : nil }
+    /// Gets the plate out of the way of the spots the agent is about to post to. Call the result once posted.
+    func clearPlate(for points: [CGPoint]) -> () -> Void { badge?.makeWay(for: points) ?? {} }
     private var wasVisible = false
     func applyVoiceFx(_ v: VoiceState) {
         guard let cursor = cursor, !stopped else { return }
@@ -1162,6 +1185,7 @@ final class AgentModel: ObservableObject {
         cursor?.stopNow()
         AgentLoop.shared.cancel()
         VoiceController.shared.cancelAll()
+        Speaker.stop()
         fxActive = false
         stopped = true
         status = "Stopped"
@@ -1334,6 +1358,7 @@ final class AgentModel: ObservableObject {
             }
         case "act":
             let appName = dict["app"] as? String
+            let replyBy = Date().addingTimeInterval(55)   // the bridge client gives up at 60 s
             ensureAppAccess(requestedApp: appName) { [weak self] granted, err in
                 guard let self = self else { return }
                 guard granted else {
@@ -1342,6 +1367,7 @@ final class AgentModel: ObservableObject {
                 }
                 var gated = dict
                 gated["app"] = self.gatedApp(appName)
+                gated["replyBy"] = replyBy
                 AgentLoop.shared.executeExternalAction(gated) { res in
                     reply(Self.jsonLine(res))
                 }
@@ -1488,7 +1514,7 @@ final class AgentModel: ObservableObject {
         let dialogPdfRisky = Guard.classifyAction(pdfUpload, targetRole: "AXTextField", targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", appName: "Safari", isInsideFileDialog: true) == .risky
         let dialogPdfNoGrace = !Guard.canUsePublishingGrace(pdfUpload, targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", isInsideFileDialog: true)
         let dialogMp4Medium = Guard.classifyAction(mp4Upload, targetRole: "AXTextField", targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", appName: "Safari", isInsideFileDialog: true) == .medium
-        let graceLabelOK = Biometric.formattedGrace(3600) == "60м" && Biometric.formattedGrace(14400) == "4ч" && Biometric.formattedGrace(18000) == "5ч" && Biometric.formattedGrace(9000) == "2ч 30м" && Biometric.formattedGrace(45) == "45с" && AgentModel.parseGraceMinutes("4ч") == 240 && AgentModel.parseGraceMinutes("2ч 30м") == 150 && AgentModel.parseGraceMinutes("9ч") == 300 && Guard.isNeverApp(bundleID: "", appName: "Keychain Access")
+        let graceLabelOK = Biometric.formattedGrace(3600) == "60m" && Biometric.formattedGrace(14400) == "4h" && Biometric.formattedGrace(18000) == "5h" && Biometric.formattedGrace(9000) == "2h 30m" && Biometric.formattedGrace(45) == "45s" && AgentModel.parseGraceMinutes("4h") == 240 && AgentModel.parseGraceMinutes("2h 30m") == 150 && AgentModel.parseGraceMinutes("4ч") == 240 && AgentModel.parseGraceMinutes("2ч 30м") == 150 && AgentModel.parseGraceMinutes("9ч") == 300 && Guard.isNeverApp(bundleID: "", appName: "Keychain Access")
         out.append(["name": "publishing_grace_and_upload_guard", "ok": gracePubOK && graceDelBlocked && graceTermBlocked && dialogRightBlocked && dialogPdfRisky && dialogPdfNoGrace && dialogMp4Medium && graceLabelOK])
 
         // 10. Default app + 5s access policy
@@ -1576,6 +1602,48 @@ final class AgentModel: ObservableObject {
         let silent = (authorized: false, ended: false)
         out.append(["name": "control_connection_cap", "ok": ControlServer.victim([open, silent, done, silent]) == 1
             && ControlServer.victim([open, done, done]) == 1 && ControlServer.victim([open, open]) == 0])
+        func reply(_ text: String) -> VoiceController.SpokenReply { VoiceController.spokenReply(VoiceController.spokenWords(text)) }
+        out.append(["name": "spoken_yes_no", "ok":
+            ["Yes.", "yes please", "Yeah, do it!", "okay, go ahead", "all right", "please do", "Please do it", "Yes, please do it", "please go ahead", "так будь ласка", "Да, давай"].allSatisfy { reply($0) == .yes }
+            && ["no thanks", "okay, cancel", "yes, stop", "don't", "never mind", "ні", "yes but wait"].allSatisfy { reply($0) == .no }
+            && ["", "please", "будь ласка", "yes but open Safari", "okay open it", "so I think", "yesterday", "do", "one"].allSatisfy { reply($0) == .unclear }])
+
+        out.append(["name": "task_stop_words", "ok": ["Stop.", "stop it please", "Стоп!", "cancel", "No, stop.", "OK stop", "Stop the task", "Stop, wait", "Нет, стоп", "Ні, стоп"].allSatisfy { VoiceController.isStopCommand($0) }
+            && ["stop scrolling and click Save", "please", "open Safari", "no, wait", "don't stop", "stop the video"].allSatisfy { !VoiceController.isStopCommand($0) }
+            && VoiceController.isContinueCommand("Continue.") && !VoiceController.isContinueCommand("continue to the next page")])
+
+        func resume(idle: Bool = true, app: Bool = false, typed: Bool = false, bar: Bool = false, voice: Bool = false, breaks: Int = 0) -> AgentLoop.ResumeGate {
+            AgentLoop.resumeGate(idle: idle, switchedApp: app, typed: typed, textBarOpen: bar, voiceBusy: voice, breaks: breaks)
+        }
+        out.append(["name": "resume_gate", "ok": resume() == .countdown && resume(idle: false) == .wait && resume(breaks: 2) == .countdown
+            && [resume(app: true), resume(typed: true), resume(bar: true), resume(voice: true), resume(breaks: 3), resume(idle: false, typed: true)].allSatisfy { $0 == .enterOnly }
+            && [0, 1.6, 1.8, 2.8, 3.8].map { AgentLoop.countdownNumber($0) } == [3, 3, 2, 1, 0]])
+
+        let spot = CGPoint(x: 10, y: 10)
+        func unnamed(_ a: AgentAction, _ target: String = "", drop: String = "") -> Bool { Guard.isUnnamedPress(a, targetLabel: target, dropLabel: drop) }
+        out.append(["name": "unnamed_click", "ok": unnamed(AgentAction(kind: .click, point: spot))
+            && unnamed(AgentAction(kind: .doubleClick, point: spot)) && unnamed(AgentAction(kind: .rightClick, point: spot))
+            && unnamed(AgentAction(kind: .type, point: spot, text: "a"))
+            && unnamed(AgentAction(kind: .drag, pick: 1, point: spot, toPoint: spot), "File")
+            && !unnamed(AgentAction(kind: .drag, pick: 1, point: spot, toPoint: spot), "File", drop: "Folder")
+            && !unnamed(AgentAction(kind: .click, point: spot), "OK") && !unnamed(AgentAction(kind: .click, pick: 1, point: spot))
+            && !unnamed(AgentAction(kind: .hover, point: spot)) && !unnamed(AgentAction(kind: .scroll, point: spot))
+            && !unnamed(AgentAction(kind: .type, text: "a"))])
+
+        let plate = CGRect(x: 100, y: 100, width: 200, height: 40)
+        let own = [OwnUI.Surface(frame: CGRect(x: 0, y: 0, width: 2000, height: 1200), visible: true, clickThrough: true),
+                   OwnUI.Surface(frame: plate, visible: true, clickThrough: false),
+                   OwnUI.Surface(frame: CGRect(x: 600, y: 600, width: 100, height: 100), visible: false, clickThrough: false)]
+        out.append(["name": "own_window_hit", "ok": OwnUI.hit(CGPoint(x: 150, y: 120), own) && !OwnUI.hit(CGPoint(x: 50, y: 50), own)
+            && !OwnUI.hit(CGPoint(x: 650, y: 650), own) && !OwnUI.hit(CGPoint(x: 301, y: 120), own) && !OwnUI.hit(spot, [])])
+
+        // A drag 150 pt to the right: the follow plate sits 26 pt right of the source, on the drop point.
+        let from = CGPoint(x: 300, y: 400), to = CGPoint(x: 450, y: 400)
+        let follow = CGRect(x: 326, y: 386, width: 240, height: 34)
+        out.append(["name": "plate_makes_way", "ok": StopBadge.inTheWay(follow, of: [from, to])
+            && !StopBadge.inTheWay(follow, of: [from]) && !StopBadge.inTheWay(follow, of: [])
+            && StopBadge.inTheWay(nil, of: [from])   // not on screen yet: it cannot be known where it appears
+            && !OwnUI.hit(to, [OwnUI.Surface(frame: follow, visible: true, clickThrough: true)])])
         return out + Guard.selfTests()
     }
 
@@ -1599,20 +1667,20 @@ final class AgentModel: ObservableObject {
         DispatchQueue.main.async {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
-            alert.messageText = "Своё окно Touch ID (макс. 5ч)"
-            alert.informativeText = "Введите длительность от 1 мин до 5 часов (например: 30м, 2ч, 2ч 30м, 4ч)."
+            alert.messageText = "Custom Touch ID window (max 5h)"
+            alert.informativeText = "Enter a duration from 1 minute to 5 hours (for example: 30m, 2h, 2h 30m, 4h)."
             alert.alertStyle = .informational
             let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
             field.stringValue = Biometric.formattedGrace(self.customTouchIDGraceSeconds)
-            field.placeholderString = "например: 2ч 30м"
+            field.placeholderString = "for example: 2h 30m"
             alert.accessoryView = field
-            alert.addButton(withTitle: "Подтвердить Touch ID")
-            alert.addButton(withTitle: "Отмена")
+            alert.addButton(withTitle: "Confirm with Touch ID")
+            alert.addButton(withTitle: "Cancel")
             alert.window.initialFirstResponder = field
             let resp = alert.runModal()
             guard resp == .alertFirstButtonReturn else { return }
             guard let mins = Self.parseGraceMinutes(field.stringValue) else {
-                self.status = "Неверный формат времени (макс. 5ч)"
+                self.status = "Invalid duration (max 5h)"
                 return
             }
             self.customTouchIDGraceMinutes = mins
