@@ -762,7 +762,7 @@ final class AgentLoop {
 
                 // Risky actions: highlight target briefly, then prompt strict Touch ID directly (or use active publishing grace)
                 if risk == .risky {
-                    let dialogDefaultBtn = hasSheetDialog ? AX.dialogDefaultButtonLabel(for: app.processIdentifier) : nil
+                    let dialogDefaultBtn = (hasSheetDialog || Guard.isFileDialogContext(windowTitle: guardWindow)) ? AX.dialogDefaultButtonLabel(for: app.processIdentifier) : nil
                     let graceEligible = !unnamed && Guard.canUsePublishingGrace(act, targetLabel: guardLabel, windowTitle: guardWindow, appBundleID: bundleID, isInsideFileDialog: hasSheetDialog, focusedRole: focusedRole, targetRole: guardRole, dialogDefaultButton: dialogDefaultBtn)
                     if graceEligible && Biometric.isGraceActive(forPID: app.processIdentifier, bundleID: bundleID) {
                         let highlightRect = targetEl.flatMap { AX.frame($0) } ?? CGRect(x: cursorPt.x - 24, y: cursorPt.y - 16, width: 48, height: 32)
@@ -1792,7 +1792,7 @@ final class AgentLoop {
                 }
 
                 if risk == .risky {
-                    let dialogDefaultBtn = hasSheetDialog ? AX.dialogDefaultButtonLabel(for: app?.processIdentifier) : nil
+                    let dialogDefaultBtn = (hasSheetDialog || Guard.isFileDialogContext(windowTitle: winTitle)) ? AX.dialogDefaultButtonLabel(for: app?.processIdentifier) : nil
                     let graceEligible = !unnamed && Guard.canUsePublishingGrace(act, targetLabel: guardLabel, windowTitle: winTitle, appBundleID: bundleID, isInsideFileDialog: hasSheetDialog, focusedRole: focusedRole, targetRole: guardRole, dialogDefaultButton: dialogDefaultBtn)
                     if graceEligible && Biometric.isGraceActive(forPID: app?.processIdentifier, bundleID: bundleID) {
                         let graceLabel = Biometric.formattedGrace(Biometric.remainingGraceSeconds)

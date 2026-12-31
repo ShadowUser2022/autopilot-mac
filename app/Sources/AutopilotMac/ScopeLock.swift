@@ -50,6 +50,7 @@ final class ScopeLock: ObservableObject {
     }
 
     @Published private(set) var activeScope: ScopeTarget?
+    @Published private(set) var activeApprovedApps: [ApprovedApp] = []
 
     private let stateLock = NSLock()
     private var _scope: ScopeTarget?
@@ -120,6 +121,7 @@ final class ScopeLock: ObservableObject {
         } else {
             _approvedApps = []
         }
+        let approvedSnapshot = _approvedApps
         stateLock.unlock()
         if target == nil || (!preserveSession && oldPID != nil && oldPID != target?.pid) {
             Biometric.revokeGrace()
@@ -127,6 +129,7 @@ final class ScopeLock: ObservableObject {
 
         let applyUI = { [weak self] in
             self?.activeScope = target
+            self?.activeApprovedApps = approvedSnapshot
             if !AgentModel.shared.stopped {
                 AgentModel.shared.status = target.map { "Locked: \($0.shortTitle)" } ?? "Idle"
             }
@@ -849,8 +852,8 @@ private final class SharingSessionCoordinator: NSObject, SCContentSharingPickerO
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        DispatchQueue.main.async {
-            guard stream === self.stream else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, stream === self.stream else { return }
             self.stream = nil
             if let s = ScopeLock.shared.current,
                let app = NSRunningApplication(processIdentifier: s.pid), !app.isTerminated,

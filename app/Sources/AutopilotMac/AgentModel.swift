@@ -519,8 +519,7 @@ final class AgentModel: ObservableObject {
             case .promptAutoAllow(let appName, let secs):
                 self.presentAccessPrompt(appName: appName, isDefaultApp: true, seconds: secs, completion: completion)
             case .promptRequireTouchID(let appName, let secs):
-                let isAdditive = ScopeLock.shared.current?.mode == .app
-                let defaultGrace = isAdditive ? (Biometric.remainingGraceSeconds > 0 ? Biometric.remainingGraceSeconds : 900) : 0
+                let defaultGrace = Biometric.remainingGraceSeconds > 0 ? Biometric.remainingGraceSeconds : 900
                 self.presentAccessPrompt(appName: appName, isDefaultApp: false, seconds: secs, graceSeconds: defaultGrace, additiveSession: true, completion: completion)
             }
         }

@@ -42,6 +42,9 @@ struct AutopilotApp: App {
             Divider()
             if let scope = scopeLock.activeScope {
                 Text("Locked: \(scope.shortTitle) (\(scope.mode == .app ? "App" : "Window"))")
+                if scopeLock.activeApprovedApps.count > 1 {
+                    Text("Session (\(scopeLock.activeApprovedApps.count)): \(scopeLock.activeApprovedApps.map(\.appName).joined(separator: ", "))")
+                }
             }
             Menu("Lock to App") {
                 ForEach(scopeLock.runningLockableApps(), id: \.processIdentifier) { app in

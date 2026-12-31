@@ -126,16 +126,22 @@ enum AX {
         guard let pid = pid else { return nil }
         let appAX = AXUIElementCreateApplication(pid)
         guard let fw = element(appAX, kAXFocusedWindowAttribute) ?? element(appAX, kAXMainWindowAttribute) else { return nil }
-        var sheetsRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(fw, "AXSheets" as CFString, &sheetsRef) == .success,
-           let sheet = (sheetsRef as? [AXUIElement])?.first,
-           let btn = element(sheet, kAXDefaultButtonAttribute) {
-            let l = label(btn).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !l.isEmpty { return l }
+        func firstSheet(of container: AXUIElement) -> AXUIElement? {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(container, "AXSheets" as CFString, &ref) == .success else { return nil }
+            return (ref as? [AXUIElement])?.first
         }
-        if let btn = element(fw, kAXDefaultButtonAttribute) {
-            let l = label(btn).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !l.isEmpty { return l }
+        var candidates: [AXUIElement] = []
+        if let s1 = firstSheet(of: fw) {
+            if let s2 = firstSheet(of: s1) { candidates.append(s2) }
+            candidates.append(s1)
+        }
+        candidates.append(fw)
+        for c in candidates {
+            if let btn = element(c, kAXDefaultButtonAttribute) {
+                let l = label(btn).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !l.isEmpty { return l }
+            }
         }
         return nil
     }
