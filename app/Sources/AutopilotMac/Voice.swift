@@ -4,7 +4,7 @@ import ScreenCaptureKit
 
 /// In-memory screenshot helper (macOS 14+ ScreenCaptureKit, zero disk writes).
 enum ScreenGrab {
-    static func capture(maxWidth: Int? = nil) -> (cgImage: CGImage, jpeg: Data?, captureRect: CGRect)? {
+    static func capture(maxWidth: Int? = nil, targetPID: pid_t? = nil) -> (cgImage: CGImage, jpeg: Data?, captureRect: CGRect)? {
         guard #available(macOS 14.0, *) else { return nil }
         let sem = DispatchSemaphore(value: 0)
         var result: (CGImage, Data?, CGRect)?
@@ -15,50 +15,51 @@ enum ScreenGrab {
             defer { sem.signal() }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return }
 
-            if let s = lockedScope {
-                if s.mode == .window, let wid = s.windowID {
-                    guard let scWin = content.windows.first(where: { $0.windowID == wid }),
-                          scWin.frame.width > 4, scWin.frame.height > 4 else { return }
-                    let cfg = SCStreamConfiguration()
-                    cfg.showsCursor = false
-                    let scale = Double((NSScreen.active ?? NSScreen.main)?.backingScaleFactor ?? 2.0)
-                    let rawW = max(1, Int(Double(scWin.frame.width) * (maxWidth == nil ? scale : 1.0)))
-                    if let mw = maxWidth, Int(scWin.frame.width) > mw {
-                        cfg.width = mw
-                        cfg.height = max(1, Int(Double(scWin.frame.height) * Double(mw) / Double(scWin.frame.width)))
-                    } else if maxWidth != nil {
-                        cfg.width = max(1, Int(scWin.frame.width))
-                        cfg.height = max(1, Int(scWin.frame.height))
-                    } else {
-                        cfg.width = rawW
-                        cfg.height = max(1, Int(Double(scWin.frame.height) * scale))
-                    }
-                    let filter = SCContentFilter(desktopIndependentWindow: scWin)
-                    guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return }
-                    let jpeg = maxWidth != nil ? NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.82]) : nil
-                    result = (cg, jpeg, scWin.frame)
-                    return
+            if let s = lockedScope, s.mode == .window, let wid = s.windowID {
+                guard let scWin = content.windows.first(where: { $0.windowID == wid }),
+                      scWin.frame.width > 4, scWin.frame.height > 4 else { return }
+                let cfg = SCStreamConfiguration()
+                cfg.showsCursor = false
+                let scale = Double((NSScreen.active ?? NSScreen.main)?.backingScaleFactor ?? 2.0)
+                let rawW = max(1, Int(Double(scWin.frame.width) * (maxWidth == nil ? scale : 1.0)))
+                if let mw = maxWidth, Int(scWin.frame.width) > mw {
+                    cfg.width = mw
+                    cfg.height = max(1, Int(Double(scWin.frame.height) * Double(mw) / Double(scWin.frame.width)))
+                } else if maxWidth != nil {
+                    cfg.width = max(1, Int(scWin.frame.width))
+                    cfg.height = max(1, Int(scWin.frame.height))
                 } else {
-                    guard let scApp = content.applications.first(where: { $0.processID == s.pid }) else { return }
-                    let appWinDisplay = content.windows.first(where: { $0.owningApplication?.processID == s.pid && $0.isOnScreen })
-                        .flatMap { w in content.displays.first { $0.frame.intersects(w.frame) } }
-                    let display = appWinDisplay ?? content.displays.first { $0.displayID == targetDisplayID } ?? content.displays.first
-                    guard let d = display else { return }
-                    let cfg = SCStreamConfiguration()
-                    cfg.showsCursor = false
-                    if let mw = maxWidth, d.width > mw {
-                        cfg.width = mw
-                        cfg.height = max(1, Int(Double(d.height) * Double(mw) / Double(d.width)))
-                    } else {
-                        cfg.width = d.width
-                        cfg.height = d.height
-                    }
-                    let filter = SCContentFilter(display: d, including: [scApp], exceptingWindows: [])
-                    guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return }
-                    let jpeg = maxWidth != nil ? NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.82]) : nil
-                    result = (cg, jpeg, d.frame)
-                    return
+                    cfg.width = rawW
+                    cfg.height = max(1, Int(Double(scWin.frame.height) * scale))
                 }
+                let filter = SCContentFilter(desktopIndependentWindow: scWin)
+                guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return }
+                let jpeg = maxWidth != nil ? NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.82]) : nil
+                result = (cg, jpeg, scWin.frame)
+                return
+            }
+
+            let effectiveAppPID: pid_t? = targetPID ?? lockedScope?.pid
+            if let pid = effectiveAppPID,
+               let scApp = content.applications.first(where: { $0.processID == pid }) {
+                let appWinDisplay = content.windows.first(where: { $0.owningApplication?.processID == pid && $0.isOnScreen })
+                    .flatMap { w in content.displays.first { $0.frame.intersects(w.frame) } }
+                let display = appWinDisplay ?? content.displays.first { $0.displayID == targetDisplayID } ?? content.displays.first
+                guard let d = display else { return }
+                let cfg = SCStreamConfiguration()
+                cfg.showsCursor = false
+                if let mw = maxWidth, d.width > mw {
+                    cfg.width = mw
+                    cfg.height = max(1, Int(Double(d.height) * Double(mw) / Double(d.width)))
+                } else {
+                    cfg.width = d.width
+                    cfg.height = d.height
+                }
+                let filter = SCContentFilter(display: d, including: [scApp], exceptingWindows: [])
+                guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return }
+                let jpeg = maxWidth != nil ? NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.82]) : nil
+                result = (cg, jpeg, d.frame)
+                return
             }
 
             let display = content.displays.first { $0.displayID == targetDisplayID } ?? content.displays.first

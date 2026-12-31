@@ -798,13 +798,15 @@ struct AccessGateView: View {
     }
 
     @ViewBuilder private func tileGrid(for prompt: AppAccessPrompt, apps: [String]) -> some View {
+        let activeApproved = ScopeLock.shared.approvedApps
         LazyVGrid(columns: tileColumns, spacing: 10) {
             ForEach(apps, id: \.self) { appName in
-                let selected = AgentModel.matchesAppName(appName, prompt.appName)
+                let selected = prompt.selectedApps.contains { AgentModel.matchesAppName($0, appName) }
                 let isDef = AgentModel.matchesAppName(appName, agent.defaultAllowedApp)
-                let accent: Color = (selected && prompt.isDefaultApp && prompt.totalSeconds > 0) ? .green : (selected ? .blue : .clear)
+                let isActiveInSession = activeApproved.contains { AgentModel.matchesAppName($0.appName, appName) }
+                let accent: Color = (selected && prompt.isDefaultApp && prompt.totalSeconds > 0 && prompt.selectedApps.count == 1) ? .green : (selected ? .blue : .clear)
                 Button {
-                    agent.selectAccessPromptApp(appName)
+                    agent.toggleAccessPromptApp(appName)
                 } label: {
                     VStack(spacing: 6) {
                         ZStack(alignment: .topTrailing) {
@@ -813,7 +815,18 @@ struct AccessGateView: View {
                                 .interpolation(.high)
                                 .frame(width: 36, height: 36)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            if isDef {
+                            if selected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(accent)
+                                    .background(Circle().fill(.background))
+                                    .offset(x: 6, y: -5)
+                            } else if isActiveInSession {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 8, height: 8)
+                                    .offset(x: 5, y: -4)
+                            } else if isDef {
                                 Image(systemName: "star.fill")
                                     .font(.system(size: 8.5, weight: .bold))
                                     .foregroundStyle(.secondary)
@@ -834,7 +847,7 @@ struct AccessGateView: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(selected ? accent.opacity(0.85) : Color.primary.opacity(0.08), lineWidth: selected ? 1.5 : 1)
+                            .strokeBorder(selected ? accent.opacity(0.85) : (isActiveInSession ? Color.green.opacity(0.45) : Color.primary.opacity(0.08)), lineWidth: selected ? 1.5 : 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -844,23 +857,45 @@ struct AccessGateView: View {
 
     var body: some View {
         if let prompt = agent.accessPrompt, !agent.stopped {
-            let apps = agent.runningTileApps(ensuring: prompt.appName)
+            let extraRequested = prompt.selectedApps.filter { !AgentModel.matchesAppName($0, prompt.appName) }
+            let apps = {
+                var list = agent.runningTileApps(ensuring: prompt.appName)
+                for extra in extraRequested where !list.contains(where: { AgentModel.matchesAppName($0, extra) }) {
+                    list.insert(extra, at: min(1, list.count))
+                }
+                return list
+            }()
+            let isAdditiveExisting = ScopeLock.shared.current?.mode == .app && prompt.selectedApps.count == 1 && !prompt.isDefaultApp
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Allow Autopilot to access this app")
-                        .font(.system(size: 15, weight: .semibold))
-                    if prompt.isDefaultApp && prompt.totalSeconds > 0 {
-                        Text("Default “\(prompt.appName)” · continues in \(prompt.remainingSeconds)s")
+                    if prompt.selectedApps.count > 1 {
+                        Text("Allow Autopilot pre-flight access (\(prompt.selectedApps.count) apps)")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text(prompt.selectedApps.joined(separator: " + ") + (prompt.reasonNote.isEmpty ? "" : " · \(prompt.reasonNote)"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
-                    } else if prompt.totalSeconds > 0 {
-                        Text("Access to “\(prompt.appName)” requested · confirm with Touch ID (\(prompt.remainingSeconds)s)")
+                    } else if isAdditiveExisting {
+                        Text("Add “\(prompt.appName)” to active session")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("Keeps existing approved apps & Touch ID grace · tip: click more tiles to approve upfront")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Selected “\(prompt.appName)” · confirm with Touch ID")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                        Text("Allow Autopilot to access this app")
+                            .font(.system(size: 15, weight: .semibold))
+                        if prompt.isDefaultApp && prompt.totalSeconds > 0 {
+                            Text("Default “\(prompt.appName)” · continues in \(prompt.remainingSeconds)s")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        } else if prompt.totalSeconds > 0 {
+                            Text("Access to “\(prompt.appName)” requested · confirm with Touch ID (\(prompt.remainingSeconds)s)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Selected “\(prompt.appName)” · confirm with Touch ID")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -943,7 +978,7 @@ struct AccessGateView: View {
                     }
                 }
 
-                if !AgentModel.matchesAppName(prompt.appName, agent.defaultAllowedApp) {
+                if prompt.selectedApps.count == 1 && !AgentModel.matchesAppName(prompt.appName, agent.defaultAllowedApp) {
                     Toggle("Make “\(prompt.appName)” the default app", isOn: Binding(
                         get: { agent.accessPrompt?.makeDefault ?? false },
                         set: { agent.accessPrompt?.makeDefault = $0 }
@@ -959,7 +994,7 @@ struct AccessGateView: View {
                         agent.openWindowPickerFromAccessPrompt()
                     }
                     Spacer()
-                    if prompt.isDefaultApp && prompt.totalSeconds > 0 && prompt.graceSeconds == 0 {
+                    if prompt.isDefaultApp && prompt.selectedApps.count == 1 && prompt.totalSeconds > 0 && prompt.graceSeconds == 0 {
                         Button("Allow  ⏎") {
                             agent.approveAccessPrompt(auto: false)
                         }

@@ -43,10 +43,17 @@ final class ScopeLock: ObservableObject {
         var ownerName: String = ""
     }
 
+    struct ApprovedApp: Equatable {
+        var pid: pid_t
+        let bundleID: String
+        let appName: String
+    }
+
     @Published private(set) var activeScope: ScopeTarget?
 
     private let stateLock = NSLock()
     private var _scope: ScopeTarget?
+    private var _approvedApps: [ApprovedApp] = []
     private var coordinatorBox: AnyObject?
 
     private init() {}
@@ -57,10 +64,17 @@ final class ScopeLock: ObservableObject {
         return _scope
     }
 
+    var approvedApps: [ApprovedApp] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _approvedApps
+    }
+
     var isLocked: Bool { current != nil }
 
     var statusDict: [String: Any] {
-        guard let s = current else { return ["locked": false] }
+        guard let s = current else { return ["locked": false, "approvedApps": []] }
+        let apps = approvedApps.map { ["pid": Int($0.pid), "bundleId": $0.bundleID, "app": $0.appName] }
         return [
             "locked": true,
             "mode": s.mode.rawValue,
@@ -70,7 +84,8 @@ final class ScopeLock: ObservableObject {
             "window": s.windowTitle,
             "windowId": Int(s.windowID ?? 0),
             "shortTitle": s.shortTitle,
-            "alive": isTargetAlive(s)
+            "alive": isTargetAlive(s),
+            "approvedApps": apps
         ]
     }
 
@@ -84,12 +99,29 @@ final class ScopeLock: ObservableObject {
         return created
     }
 
-    private func setScope(_ target: ScopeTarget?) {
+    private func setScope(_ target: ScopeTarget?, preserveSession: Bool = false) {
         stateLock.lock()
         let oldPID = _scope?.pid
         _scope = target
+        if let t = target {
+            if !preserveSession || t.mode == .window {
+                _approvedApps = t.mode == .app ? [ApprovedApp(pid: t.pid, bundleID: t.bundleID, appName: t.appName)] : []
+            } else {
+                let entry = ApprovedApp(pid: t.pid, bundleID: t.bundleID, appName: t.appName)
+                if let idx = _approvedApps.firstIndex(where: {
+                    (!t.bundleID.isEmpty && $0.bundleID.lowercased() == t.bundleID.lowercased())
+                        || $0.appName.lowercased() == t.appName.lowercased()
+                }) {
+                    _approvedApps[idx] = entry
+                } else {
+                    _approvedApps.append(entry)
+                }
+            }
+        } else {
+            _approvedApps = []
+        }
         stateLock.unlock()
-        if oldPID != target?.pid {
+        if target == nil || (!preserveSession && oldPID != nil && oldPID != target?.pid) {
             Biometric.revokeGrace()
         }
 
@@ -104,6 +136,47 @@ final class ScopeLock: ObservableObject {
         } else {
             DispatchQueue.main.async(execute: applyUI)
         }
+    }
+
+    func approveSessionApps(_ apps: [NSRunningApplication]) -> [String: Any] {
+        let valid = apps.filter {
+            !$0.isTerminated
+                && $0.processIdentifier != getpid()
+                && !Guard.isNeverApp(bundleID: $0.bundleIdentifier ?? "", appName: $0.localizedName ?? "")
+        }
+        guard let primary = valid.first else {
+            return ["ok": false, "error": "No valid running apps to approve."]
+        }
+        let wasAppMode = current?.mode == .app
+        let primaryTarget = ScopeTarget(
+            mode: .app,
+            pid: primary.processIdentifier,
+            bundleID: primary.bundleIdentifier ?? "",
+            appName: primary.localizedName ?? "App",
+            windowTitle: "",
+            windowID: nil
+        )
+        stateLock.lock()
+        if !wasAppMode { _approvedApps = [] }
+        for app in valid {
+            let bid = app.bundleIdentifier ?? ""
+            let name = app.localizedName ?? "App"
+            let entry = ApprovedApp(pid: app.processIdentifier, bundleID: bid, appName: name)
+            if let idx = _approvedApps.firstIndex(where: {
+                (!bid.isEmpty && $0.bundleID.lowercased() == bid.lowercased())
+                    || $0.appName.lowercased() == name.lowercased()
+            }) {
+                _approvedApps[idx] = entry
+            } else {
+                _approvedApps.append(entry)
+            }
+        }
+        stateLock.unlock()
+        setScope(primaryTarget, preserveSession: true)
+        if #available(macOS 14.0, *) {
+            coordinator.attachProgrammaticStream(target: primaryTarget)
+        }
+        return ["ok": true, "scopeLock": statusDict]
     }
 
     fileprivate func applyPickerTarget(_ target: ScopeTarget) {
@@ -229,7 +302,7 @@ final class ScopeLock: ObservableObject {
         return ["ok": true, "scopeLock": statusDict]
     }
 
-    func lockToPID(_ pid: pid_t, preferWindow: Bool = true, windowTitleSubstring: String? = nil) -> [String: Any] {
+    func lockToPID(_ pid: pid_t, preferWindow: Bool = true, windowTitleSubstring: String? = nil, preserveSession: Bool = false) -> [String: Any] {
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated, pid != getpid() else {
             return ["ok": false, "error": "Target process \(pid) is not running."]
         }
@@ -260,7 +333,7 @@ final class ScopeLock: ObservableObject {
             windowTitle: "",
             windowID: nil
         )
-        setScope(target)
+        setScope(target, preserveSession: preserveSession && !preferWindow)
         if #available(macOS 14.0, *) {
             coordinator.attachProgrammaticStream(target: target)
         }
@@ -281,6 +354,12 @@ final class ScopeLock: ObservableObject {
             return []
         }
         return list.compactMap { parseWindowSnapshot($0) }
+    }
+
+    static func hasVisibleOnScreenWindow(pid: pid_t) -> Bool {
+        onScreenWindows().contains {
+            $0.ownerPID == pid && $0.layer == 0 && $0.alpha > 0.01 && $0.bounds.width > 40 && $0.bounds.height > 40
+        }
     }
 
     private static func parseWindowSnapshot(_ dict: [String: Any]) -> WindowSnapshot? {
@@ -374,32 +453,107 @@ final class ScopeLock: ObservableObject {
         return Self.browserBundleIDs.contains(s.bundleID.lowercased())
     }
 
-    func matchesLockedApp(_ requestedName: String?, scope: ScopeTarget? = nil) -> Bool {
-        guard let s = scope ?? current else { return true }
-        let raw = (requestedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private static func nameMatches(_ query: String, appName: String, bundleID: String) -> Bool {
+        let raw = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if raw.isEmpty { return true }
         let aliases: [String: String] = ["fcp": "final cut", "ae": "after effects", "pr": "premiere", "ps": "photoshop"]
         let q = aliases[raw] ?? raw
-        let appLower = s.appName.lowercased()
-        let bundleLower = s.bundleID.lowercased()
+        let appLower = appName.lowercased()
+        let bundleLower = bundleID.lowercased()
         return appLower == q || appLower.contains(q) || q.contains(appLower) || (!bundleLower.isEmpty && bundleLower.contains(q))
+    }
+
+    func findApprovedRunningApp(_ requestedName: String?) -> NSRunningApplication? {
+        let raw = (requestedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let curScope = current
+        if raw.isEmpty {
+            guard let s = curScope else { return nil }
+            if let app = NSRunningApplication(processIdentifier: s.pid), !app.isTerminated { return app }
+            return nil
+        }
+        stateLock.lock()
+        let snapshot = _approvedApps
+        stateLock.unlock()
+        guard let idx = snapshot.firstIndex(where: { Self.nameMatches(raw, appName: $0.appName, bundleID: $0.bundleID) }) else {
+            return nil
+        }
+        let entry = snapshot[idx]
+        if let app = NSRunningApplication(processIdentifier: entry.pid), !app.isTerminated {
+            return app
+        }
+        guard !entry.bundleID.isEmpty,
+              let relaunched = NSWorkspace.shared.runningApplications.first(where: {
+                  !$0.isTerminated
+                      && ($0.activationPolicy == .regular || $0.bundleIdentifier == "com.apple.finder")
+                      && ($0.bundleIdentifier ?? "").lowercased() == entry.bundleID.lowercased()
+              }) else {
+            return nil
+        }
+        stateLock.lock()
+        if let liveIdx = _approvedApps.firstIndex(where: { $0.bundleID.lowercased() == entry.bundleID.lowercased() }) {
+            _approvedApps[liveIdx].pid = relaunched.processIdentifier
+        }
+        stateLock.unlock()
+        return relaunched
+    }
+
+    @discardableResult
+    func switchToApprovedAppIfNeeded(_ requestedName: String?) -> NSRunningApplication? {
+        guard let s = current, s.mode == .app,
+              let raw = requestedName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              let app = findApprovedRunningApp(raw) else { return nil }
+        if s.pid != app.processIdentifier {
+            let next = ScopeTarget(
+                mode: .app,
+                pid: app.processIdentifier,
+                bundleID: app.bundleIdentifier ?? "",
+                appName: app.localizedName ?? raw,
+                windowTitle: "",
+                windowID: nil
+            )
+            setScope(next, preserveSession: true)
+        }
+        return app
+    }
+
+    func matchesLockedApp(_ requestedName: String?, scope overrideScope: ScopeTarget? = nil) -> Bool {
+        if let s = overrideScope {
+            return Self.nameMatches(requestedName ?? "", appName: s.appName, bundleID: s.bundleID)
+        }
+        guard let s = current else { return true }
+        if Self.nameMatches(requestedName ?? "", appName: s.appName, bundleID: s.bundleID) {
+            return true
+        }
+        if s.mode == .app && findApprovedRunningApp(requestedName) != nil {
+            return true
+        }
+        return false
     }
 
     private static let ignoredSystemOwners: Set<String> = [
         "Window Server", "Dock", "Control Center", "SystemUIServer", "Notification Center", "Wallpaper", "Spotlight"
     ]
 
+    private func allowedPIDs(for scope: ScopeTarget, overrideScope: ScopeTarget?) -> Set<pid_t> {
+        var pids: Set<pid_t> = [scope.pid]
+        if overrideScope == nil && scope.mode == .app {
+            for a in approvedApps { pids.insert(a.pid) }
+        }
+        return pids
+    }
+
     /// Validates that `pt` lies inside the locked app/window's own bounds even when another app window is currently in front (used ONLY for non-CGEvent Safari DOM JS execution, which executes inside Safari's tab memory and cannot hit foreground windows).
     func validateInAppBounds(_ pt: CGPoint, targetAppPID: pid_t?, scope overrideScope: ScopeTarget? = nil, windowList overrideWindows: [WindowSnapshot]? = nil) -> (ok: Bool, reason: String) {
         guard let s = overrideScope ?? current else { return (true, "unlocked") }
-        if overrideWindows == nil && !isTargetAlive(s) {
+        let allowed = allowedPIDs(for: s, overrideScope: overrideScope)
+        if overrideWindows == nil && !isTargetAlive(s) && !(overrideScope == nil && s.mode == .app && allowed.contains { NSRunningApplication(processIdentifier: $0)?.isTerminated == false }) {
             return (false, "Locked target “\(s.shortTitle)” is closed or off-screen.")
         }
-        if let tpid = targetAppPID, tpid != s.pid {
+        if let tpid = targetAppPID, !allowed.contains(tpid) {
             return (false, "Target app does not match locked scope “\(s.shortTitle)”.")
         }
         let wins = (overrideWindows ?? Self.onScreenWindows()).filter {
-            $0.ownerPID == s.pid && $0.alpha > 0.01 && $0.layer == 0
+            allowed.contains($0.ownerPID) && $0.alpha > 0.01 && $0.layer == 0
         }
         switch s.mode {
         case .window:
@@ -418,14 +572,15 @@ final class ScopeLock: ObservableObject {
 
     func validatePoint(_ pt: CGPoint, scope overrideScope: ScopeTarget? = nil, windowList overrideWindows: [WindowSnapshot]? = nil) -> (ok: Bool, reason: String) {
         guard let s = overrideScope ?? current else { return (true, "unlocked") }
-        if overrideWindows == nil && !isTargetAlive(s) {
+        let allowed = allowedPIDs(for: s, overrideScope: overrideScope)
+        if overrideWindows == nil && !isTargetAlive(s) && !(overrideScope == nil && s.mode == .app && allowed.contains { NSRunningApplication(processIdentifier: $0)?.isTerminated == false }) {
             return (false, "Locked target “\(s.shortTitle)” is closed or off-screen.")
         }
 
         let myPID = getpid()
         let wins = (overrideWindows ?? Self.onScreenWindows()).filter { w in
             guard w.ownerPID != myPID, w.alpha > 0.01, w.layer >= 0 else { return false }
-            if w.ownerPID == s.pid {
+            if allowed.contains(w.ownerPID) {
                 return w.layer < 500
             }
             if Self.ignoredSystemOwners.contains(w.ownerName) { return false }
@@ -453,11 +608,13 @@ final class ScopeLock: ObservableObject {
 
         case .app:
             if let top = wins.first(where: { $0.bounds.contains(pt) }) {
-                return top.ownerPID == s.pid
+                return allowed.contains(top.ownerPID)
                     ? (true, "ok")
                     : (false, "Point (\(Int(pt.x)), \(Int(pt.y))) belongs to another app.")
             }
-            if pt.y <= 45 && overrideWindows == nil && NSWorkspace.shared.frontmostApplication?.processIdentifier == s.pid {
+            if pt.y <= 45 && overrideWindows == nil,
+               let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+               allowed.contains(frontPID) {
                 return (true, "ok")
             }
             return (false, "Point (\(Int(pt.x)), \(Int(pt.y))) is outside locked app “\(s.appName)”.")
@@ -466,10 +623,11 @@ final class ScopeLock: ObservableObject {
 
     func validateAction(_ action: AgentAction, targetAppPID: pid_t?, scope overrideScope: ScopeTarget? = nil, windowList overrideWindows: [WindowSnapshot]? = nil) -> (ok: Bool, reason: String) {
         guard let s = overrideScope ?? current else { return (true, "unlocked") }
-        if overrideWindows == nil && !isTargetAlive(s) {
+        let allowed = allowedPIDs(for: s, overrideScope: overrideScope)
+        if overrideWindows == nil && !isTargetAlive(s) && !(overrideScope == nil && s.mode == .app && allowed.contains { NSRunningApplication(processIdentifier: $0)?.isTerminated == false }) {
             return (false, "Locked target “\(s.shortTitle)” is closed or off-screen.")
         }
-        if let tpid = targetAppPID, tpid != s.pid {
+        if let tpid = targetAppPID, !allowed.contains(tpid) {
             return (false, "Target app does not match locked scope “\(s.shortTitle)”.")
         }
 
@@ -552,6 +710,7 @@ final class ScopeLock: ObservableObject {
 private final class SharingSessionCoordinator: NSObject, SCContentSharingPickerObserver, SCStreamDelegate, SCStreamOutput {
     private var stream: SCStream?
     private let sampleQueue = DispatchQueue(label: "autopilot.scopelock.stream")
+    private var lastStreamRetryAt: Date = .distantPast
 
     func presentPicker() {
         let picker = SCContentSharingPicker.shared
@@ -693,6 +852,19 @@ private final class SharingSessionCoordinator: NSObject, SCContentSharingPickerO
         DispatchQueue.main.async {
             guard stream === self.stream else { return }
             self.stream = nil
+            if let s = ScopeLock.shared.current,
+               let app = NSRunningApplication(processIdentifier: s.pid), !app.isTerminated,
+               (s.mode == .app || ScopeLock.shared.liveWindowBounds(for: s) != nil) {
+                // Stream dropped due to window/fullscreen/Space transition while target is still alive: keep ScopeLock & grace!
+                if Date().timeIntervalSince(self.lastStreamRetryAt) >= 5.0 {
+                    self.lastStreamRetryAt = Date()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                        guard let cur = ScopeLock.shared.current, ScopeLock.shared.isTargetAlive(cur) else { return }
+                        self?.attachProgrammaticStream(target: cur)
+                    }
+                }
+                return
+            }
             SCContentSharingPicker.shared.isActive = false
             AgentLoop.shared.cancel()
             ScopeLock.shared.clearOnStreamStop()

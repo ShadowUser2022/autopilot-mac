@@ -255,12 +255,15 @@ MCP_TOOLS = [
     },
     {
         "name": "autopilot_scope",
-        "description": "Inspect, lock, or unlock Autopilot's window/app scope boundary (including macOS native SCContentSharingPicker purple window-sharing indicator). lock_front, lock_app and unlock ask the user for Touch ID.",
+        "description": "Inspect, preflight-approve multiple apps in one Touch ID prompt, lock, or unlock Autopilot's window/app scope boundary (including macOS native SCContentSharingPicker purple window-sharing indicator). preflight, lock_front, lock_app and unlock ask the user for Touch ID.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["status", "pick", "lock_front", "lock_app", "unlock"]},
+                "action": {"type": "string", "enum": ["status", "pick", "lock_front", "lock_app", "preflight", "unlock"]},
                 "app": {"type": "string", "description": "App name when action is 'lock_app'"},
+                "apps": {"type": "array", "items": {"type": "string"}, "description": "List of macOS app names to approve upfront in one Touch ID prompt when action is 'preflight'"},
+                "grace_minutes": {"type": "integer", "description": "Optional Touch ID grace window in minutes (1..300, default 15) for preflight"},
+                "reason": {"type": "string", "description": "Short task summary shown in the preflight popup"},
                 "window": {"type": "string", "description": "Optional window title substring when action is 'lock_app'"},
             },
             "required": ["action"],
@@ -442,6 +445,9 @@ def main() -> int:
         elif args[1].startswith("{"):
             payload = json.loads(args[1])
             payload["cmd"] = "scope"
+            res = send_cmd(payload, timeout=60.0)
+        elif args[1] == "preflight" and len(args) > 2:
+            payload = {"cmd": "scope", "action": "preflight", "apps": [a.strip() for a in " ".join(args[2:]).split(",") if a.strip()]}
             res = send_cmd(payload, timeout=60.0)
         else:
             payload = {"cmd": "scope", "action": args[1]}

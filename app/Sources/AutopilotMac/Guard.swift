@@ -122,6 +122,9 @@ enum Guard {
         "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "co.zeit.hyper",
         "com.apple.scripteditor2", "com.apple.automator", "com.apple.systempreferences", "com.apple.settings"
     ]
+    static func isRiskyBundle(_ bundleID: String) -> Bool {
+        riskyBundles.contains(bundleID.lowercased())
+    }
 
     /// IDEs have built-in terminals: there Return or a newline runs a command.
     private static let ideBundles: Set<String> = [
@@ -226,9 +229,12 @@ enum Guard {
         "mp3", "wav", "m4a", "aac", "flac", "aiff",
         "srt", "vtt", "ass"
     ]
+    private static let localCreativeExtensions: Set<String> = [
+        "fcpxml", "fcpxmld", "aep", "prproj", "drp", "psd", "ai", "xml"
+    ]
 
     /// Detects explicit file paths or filenames with extensions outside safe media formats (e.g. .pdf, .zip, .json, .docx).
-    static func isNonMediaFilePath(_ text: String) -> Bool {
+    static func isNonMediaFilePath(_ text: String, allowLocalProjectFiles: Bool = false) -> Bool {
         let lower = text.lowercased()
         let pattern = "(?:^|[\\s\"'(/\\\\])[^\\s\"'<>|]+\\.([a-z0-9]{2,6})(?=$|[\\s\"'),;])"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
@@ -243,11 +249,26 @@ enum Guard {
             if !fullMatch.contains("/") && !fullMatch.contains("\\") && webTLDs.contains(ext) {
                 continue
             }
+            if allowLocalProjectFiles && localCreativeExtensions.contains(ext) {
+                continue
+            }
             if !safeMediaExtensions.contains(ext) {
                 return true
             }
         }
         return false
+    }
+
+    static func isSafeDialogDefaultButton(_ rawLabel: String?) -> Bool {
+        guard let raw = rawLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
+        let norm = normalizeLabel(raw)
+        if hasPaymentWord(norm) { return false }
+        let safeExactOrPrefix = [
+            "open", "import", "import selected", "go", "choose", "select",
+            "открыть", "импорт", "импортировать", "перейти", "выбрать",
+            "відкрити", "імпорт", "імпортувати", "вибрати"
+        ]
+        return safeExactOrPrefix.contains { norm == $0 || norm.hasPrefix($0 + " ") }
     }
 
     static func isFileDialogContext(windowTitle: String, hasSheet: Bool = false) -> Bool {
@@ -383,10 +404,14 @@ enum Guard {
 
         // 1.5 FILE DIALOG GUARD: allow media selection, block right-click/drag/cmd+delete, elevate non-media files to Touch ID
         let inFileDialog = isInsideFileDialog || isFileDialogContext(windowTitle: windowTitle)
+        let isBrowser = ScopeLock.browserBundleIDs.contains(lowerBundle)
+        let allowProjectExt = !lowerBundle.isEmpty && !isBrowser && !riskyBundles.contains(lowerBundle)
         if inFileDialog {
             if action.kind == .rightClick || action.kind == .drag { return .never }
             if let c = combo, c.cmd && c.isDelete { return .never }
-            if isNonMediaFilePath(action.text) || isNonMediaFilePath(targetLabel) || isNonMediaFilePath(action.reason) {
+            if isNonMediaFilePath(action.text, allowLocalProjectFiles: allowProjectExt)
+                || isNonMediaFilePath(targetLabel, allowLocalProjectFiles: allowProjectExt)
+                || isNonMediaFilePath(action.reason, allowLocalProjectFiles: allowProjectExt) {
                 return .risky
             }
         }
@@ -445,10 +470,13 @@ enum Guard {
         appBundleID: String = "",
         isInsideFileDialog: Bool = false,
         focusedRole: String = "",
-        targetRole: String = ""
+        targetRole: String = "",
+        dialogDefaultButton: String? = nil
     ) -> Bool {
         let lowerBundle = appBundleID.lowercased()
         let inFileDialog = isInsideFileDialog || isFileDialogContext(windowTitle: windowTitle)
+        let isBrowser = ScopeLock.browserBundleIDs.contains(lowerBundle)
+        let allowProjectExt = !lowerBundle.isEmpty && !isBrowser && !riskyBundles.contains(lowerBundle)
         if riskyBundles.contains(lowerBundle) { return false }
         // An unnamed thing under the pointer may be a trash button: always ask.
         if [ActionKind.click, .doubleClick, .rightClick, .drag].contains(action.kind)
@@ -458,8 +486,15 @@ enum Guard {
                   !(inFileDialog && c.canonical == "cmd+d") else { return false }
         }
         // Return in a dialog presses whatever the default button is; in an IDE it can run a command.
-        if canSubmit(action, focusedRole: focusedRole, targetRole: targetRole) && (inFileDialog || isIDE(lowerBundle)) { return false }
-        if inFileDialog && (isNonMediaFilePath(action.text) || isNonMediaFilePath(targetLabel) || isNonMediaFilePath(action.reason)) {
+        if canSubmit(action, focusedRole: focusedRole, targetRole: targetRole) {
+            if isIDE(lowerBundle) { return false }
+            if inFileDialog {
+                if isBrowser || !isSafeDialogDefaultButton(dialogDefaultButton) { return false }
+            }
+        }
+        if inFileDialog && (isNonMediaFilePath(action.text, allowLocalProjectFiles: allowProjectExt)
+            || isNonMediaFilePath(targetLabel, allowLocalProjectFiles: allowProjectExt)
+            || isNonMediaFilePath(action.reason, allowLocalProjectFiles: allowProjectExt)) {
             return false
         }
         let combined = "\(normalizeLabel(targetLabel)) \(normalizeLabel(action.reason))"
@@ -634,7 +669,29 @@ extension Guard {
             && !canUsePublishingGrace(AgentAction(kind: .key, text: "return"), targetLabel: "", windowTitle: "",
                                       appBundleID: ide, focusedRole: "AXTextArea")
 
+        // Smart dialog default button grace & local creative extensions
+        let safeDialogGrace = canUsePublishingGrace(AgentAction(kind: .key, text: "return"), targetLabel: "", windowTitle: "Open",
+                                                    appBundleID: "com.apple.FinalCut", isInsideFileDialog: true, dialogDefaultButton: "Import Selected")
+            && canUsePublishingGrace(AgentAction(kind: .key, text: "return"), targetLabel: "", windowTitle: "Go to Folder",
+                                     appBundleID: "com.apple.finder", isInsideFileDialog: true, dialogDefaultButton: "Go")
+            && !canUsePublishingGrace(AgentAction(kind: .key, text: "return"), targetLabel: "", windowTitle: "Save",
+                                      appBundleID: "com.apple.FinalCut", isInsideFileDialog: true, dialogDefaultButton: "Replace")
+            && !canUsePublishingGrace(AgentAction(kind: .key, text: "return"), targetLabel: "", windowTitle: "Open",
+                                      appBundleID: "com.apple.Safari", isInsideFileDialog: true, dialogDefaultButton: "Open")
+            && !canUsePublishingGrace(AgentAction(kind: .key, text: "return"), targetLabel: "", windowTitle: "Open",
+                                      appBundleID: "com.apple.FinalCut", isInsideFileDialog: true, dialogDefaultButton: nil)
+            && !isSafeDialogDefaultButton("Don't Save")
+            && !isSafeDialogDefaultButton("Delete")
+        let creativeExt = classifyAction(AgentAction(kind: .type, text: "/Users/tolik/Projects/cut_v2.fcpxml"), targetRole: "AXTextField",
+                                         targetLabel: "Go to Folder", windowTitle: "Open", appBundleID: "com.apple.FinalCut", isInsideFileDialog: true) == .medium
+            && classifyAction(AgentAction(kind: .type, text: "/Users/tolik/Projects/cut_v2.fcpxml"), targetRole: "AXTextField",
+                              targetLabel: "Open", windowTitle: "Open", appBundleID: "com.apple.Safari", isInsideFileDialog: true) == .risky
+            && classifyAction(AgentAction(kind: .type, text: "/Users/tolik/Projects/secret.pdf"), targetRole: "AXTextField",
+                              targetLabel: "Go to Folder", windowTitle: "Open", appBundleID: "com.apple.FinalCut", isInsideFileDialog: true) == .risky
+
         return [
+            ["name": "safe_dialog_button_grace", "ok": safeDialogGrace],
+            ["name": "local_creative_extensions", "ok": creativeExt],
             ["name": "russian_payment_words", "ok": russianPayments],
             ["name": "ru_uk_money_buttons", "ok": moneyButtons && maybeMoney],
             ["name": "titled_file_dialog_no_grace", "ok": titledDialog],
@@ -656,7 +713,8 @@ extension Guard {
 enum Biometric {
     private static var activeContext: LAContext?
     private static var graceUntil: Date?
-    private static var graceAppPID: pid_t?
+    private static var graceAppPIDs: Set<pid_t> = []
+    private static var graceBundleIDs: Set<String> = []
 
     /// When true (default), requires Touch ID biometrics only — blocks Mac password fallback.
     static var strictOnly: Bool { AgentModel.shared.strictTouchID }
@@ -674,21 +732,30 @@ enum Biometric {
         let rem = Int(ceil(until.timeIntervalSinceNow))
         if rem <= 0 {
             graceUntil = nil
-            graceAppPID = nil
+            graceAppPIDs.removeAll()
+            graceBundleIDs.removeAll()
             return 0
         }
         return rem
     }
 
-    static func isGraceActive(forPID pid: pid_t?) -> Bool {
-        guard let pid = pid, let gPid = graceAppPID, pid == gPid else { return false }
-        return remainingGraceSeconds > 0
+    static func isGraceActive(forPID pid: pid_t?, bundleID: String = "") -> Bool {
+        guard remainingGraceSeconds > 0 else { return false }
+        if let pid = pid, graceAppPIDs.contains(pid) { return true }
+        let low = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !low.isEmpty, graceBundleIDs.contains(low),
+           !Guard.isRiskyBundle(low), !Guard.isNeverApp(bundleID: low, appName: "") {
+            if let pid = pid { graceAppPIDs.insert(pid) }
+            return true
+        }
+        return false
     }
 
     static func revokeGrace() {
         let work = {
             graceUntil = nil
-            graceAppPID = nil
+            graceAppPIDs.removeAll()
+            graceBundleIDs.removeAll()
             AgentModel.shared.touchIDGraceRemaining = 0
         }
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
@@ -722,9 +789,8 @@ enum Biometric {
             }
         }
         ws.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { note in
-            if let terminated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-               let gPid = graceAppPID, terminated.processIdentifier == gPid {
-                revokeGrace()
+            if let terminated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                graceAppPIDs.remove(terminated.processIdentifier)
             }
         }
         DistributedNotificationCenter.default().addObserver(
@@ -736,15 +802,46 @@ enum Biometric {
         }
     }
 
-    static func armPublishingGrace(seconds: Int, forPID pid: pid_t?, appName: String = "") {
+    static func armPublishingGrace(seconds: Int, forPID pid: pid_t?, bundleID: String = "", appName: String = "", additive: Bool = true) {
         guard seconds > 0, let pid = pid else { return }
+        let clamped = min(max(seconds, 5), 18000)
+        let resolvedBundle = (bundleID.isEmpty ? (NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "") : bundleID)
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let work = {
+            installSafetyObservers()
+            if !additive {
+                graceAppPIDs.removeAll()
+                graceBundleIDs.removeAll()
+            }
+            let newUntil = Date().addingTimeInterval(TimeInterval(clamped))
+            graceUntil = additive ? max(graceUntil ?? newUntil, newUntil) : newUntil
+            graceAppPIDs.insert(pid)
+            if !resolvedBundle.isEmpty, !Guard.isRiskyBundle(resolvedBundle), !Guard.isNeverApp(bundleID: resolvedBundle, appName: appName) {
+                graceBundleIDs.insert(resolvedBundle)
+            }
+            AgentModel.shared.startGraceCountdown()
+            Journal.shared.log(heard: "touch_id_grace", action: "grace_\(clamped)s", target: appName.isEmpty ? "pid:\(pid)" : appName, result: "armed")
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
+    static func armPublishingGraceForApps(seconds: Int, apps: [(pid: pid_t, bundleID: String, name: String)]) {
+        guard seconds > 0, !apps.isEmpty else { return }
         let clamped = min(max(seconds, 5), 18000)
         let work = {
             installSafetyObservers()
-            graceUntil = Date().addingTimeInterval(TimeInterval(clamped))
-            graceAppPID = pid
+            let newUntil = Date().addingTimeInterval(TimeInterval(clamped))
+            graceUntil = max(graceUntil ?? newUntil, newUntil)
+            var names: [String] = []
+            for a in apps {
+                let low = a.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !Guard.isRiskyBundle(low), !Guard.isNeverApp(bundleID: low, appName: a.name) else { continue }
+                graceAppPIDs.insert(a.pid)
+                if !low.isEmpty { graceBundleIDs.insert(low) }
+                if !a.name.isEmpty { names.append(a.name) }
+            }
             AgentModel.shared.startGraceCountdown()
-            Journal.shared.log(heard: "touch_id_grace", action: "grace_\(clamped)s", target: appName.isEmpty ? "pid:\(pid)" : appName, result: "armed")
+            Journal.shared.log(heard: "touch_id_grace", action: "grace_\(clamped)s", target: names.isEmpty ? "session" : names.joined(separator: ", "), result: "armed")
         }
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
@@ -764,6 +861,7 @@ enum Biometric {
         reason: String,
         allowPasswordFallback: Bool? = nil,
         forPID: pid_t? = nil,
+        bundleID: String = "",
         graceSeconds: @escaping () -> Int = { 0 },
         _ done: @escaping (Bool) -> Void
     ) {
@@ -795,7 +893,7 @@ enum Biometric {
                     if ok {
                         let g = graceSeconds()
                         if g > 0, let pid = forPID {
-                            armPublishingGrace(seconds: g, forPID: pid)
+                            armPublishingGrace(seconds: g, forPID: pid, bundleID: bundleID)
                         }
                     }
                     done(ok)

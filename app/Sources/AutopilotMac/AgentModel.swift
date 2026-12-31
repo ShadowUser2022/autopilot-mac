@@ -4,12 +4,39 @@ import Combine
 
 struct AppAccessPrompt: Equatable {
     var appName: String
+    var selectedApps: [String]
     var isDefaultApp: Bool
     let isManualPicker: Bool
     var remainingSeconds: Int
     var totalSeconds: Int
     var makeDefault: Bool = false
     var graceSeconds: Int = 0
+    var additiveSession: Bool = true
+    var reasonNote: String = ""
+
+    init(
+        appName: String,
+        selectedApps: [String]? = nil,
+        isDefaultApp: Bool,
+        isManualPicker: Bool,
+        remainingSeconds: Int,
+        totalSeconds: Int,
+        makeDefault: Bool = false,
+        graceSeconds: Int = 0,
+        additiveSession: Bool = true,
+        reasonNote: String = ""
+    ) {
+        self.appName = appName
+        self.selectedApps = (selectedApps?.isEmpty == false) ? selectedApps! : [appName]
+        self.isDefaultApp = isDefaultApp
+        self.isManualPicker = isManualPicker
+        self.remainingSeconds = remainingSeconds
+        self.totalSeconds = totalSeconds
+        self.makeDefault = makeDefault
+        self.graceSeconds = graceSeconds
+        self.additiveSession = additiveSession
+        self.reasonNote = reasonNote
+    }
 }
 
 enum AccessGateDecision: Equatable {
@@ -368,7 +395,32 @@ final class AgentModel: ObservableObject {
             prompt.totalSeconds = 0
             prompt.remainingSeconds = 0
             prompt.appName = appName
+            prompt.selectedApps = [appName]
             prompt.isDefaultApp = Self.matchesAppName(appName, self.defaultAllowedApp)
+            self.accessPrompt = prompt
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
+    func toggleAccessPromptApp(_ appName: String) {
+        let work = { [weak self] in
+            guard let self = self, var prompt = self.accessPrompt else { return }
+            guard !Guard.isNeverApp(bundleID: "", appName: appName) else { return }
+            self.accessPromptTimer?.invalidate()
+            self.accessPromptTimer = nil
+            prompt.totalSeconds = 0
+            prompt.remainingSeconds = 0
+            if let idx = prompt.selectedApps.firstIndex(where: { Self.matchesAppName($0, appName) }) {
+                if prompt.selectedApps.count > 1 {
+                    prompt.selectedApps.remove(at: idx)
+                }
+            } else {
+                prompt.selectedApps.append(appName)
+            }
+            if let first = prompt.selectedApps.first {
+                prompt.appName = first
+                prompt.isDefaultApp = prompt.selectedApps.count == 1 && Self.matchesAppName(first, self.defaultAllowedApp)
+            }
             self.accessPrompt = prompt
         }
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
@@ -409,26 +461,39 @@ final class AgentModel: ObservableObject {
         requestedApp: String?,
         scope: ScopeTarget?,
         defaultSafariOnly: Bool,
-        defaultApp: String = "Safari"
+        defaultApp: String = "Safari",
+        approvedApps: [ScopeLock.ApprovedApp] = []
     ) -> AccessGateDecision {
-        if let s = scope {
-            if ScopeLock.shared.matchesLockedApp(requestedApp, scope: s) {
-                return .allowImmediately
-            }
-            return .deny("Blocked by Scope Lock: locked to “\(s.shortTitle)”.")
-        }
-        guard defaultSafariOnly else { return .allowImmediately }
         let trimmedDefault = defaultApp.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallback = trimmedDefault.isEmpty ? "Safari" : trimmedDefault
         let trimmed = (requestedApp ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let targetName = trimmed.isEmpty ? fallback : trimmed
+        if let s = scope {
+            if ScopeLock.shared.matchesLockedApp(requestedApp, scope: s) {
+                return .allowImmediately
+            }
+            if s.mode == .app {
+                if approvedApps.contains(where: {
+                    let al = $0.appName.lowercased(), bl = $0.bundleID.lowercased(), ql = targetName.lowercased()
+                    return al == ql || al.contains(ql) || ql.contains(al) || (!bl.isEmpty && bl.contains(ql))
+                }) {
+                    return .allowImmediately
+                }
+                if Guard.isNeverApp(bundleID: "", appName: targetName) {
+                    return .deny("Blocked for safety: “\(targetName)” is a protected app.")
+                }
+                return .promptRequireTouchID(appName: targetName, timeoutSeconds: 30)
+            }
+            return .deny("Blocked by Scope Lock: locked to “\(s.shortTitle)”.")
+        }
+        guard defaultSafariOnly else { return .allowImmediately }
         if Guard.isNeverApp(bundleID: "", appName: targetName) {
             return .deny("Blocked for safety: “\(targetName)” is a protected app.")
         }
         if matchesAppName(targetName, fallback) {
-            return .promptAutoAllow(appName: fallback, seconds: 5)
+            return .promptAutoAllow(appName: fallback, seconds: 3)
         }
-        return .promptRequireTouchID(appName: targetName, timeoutSeconds: 15)
+        return .promptRequireTouchID(appName: targetName, timeoutSeconds: 30)
     }
 
     func ensureAppAccess(requestedApp: String?, completion: @escaping (Bool, String?) -> Void) {
@@ -439,9 +504,11 @@ final class AgentModel: ObservableObject {
                 requestedApp: requestedApp,
                 scope: ScopeLock.shared.current,
                 defaultSafariOnly: self.defaultSafariOnly,
-                defaultApp: self.defaultAllowedApp
+                defaultApp: self.defaultAllowedApp,
+                approvedApps: ScopeLock.shared.approvedApps
             ) {
             case .allowImmediately:
+                _ = ScopeLock.shared.switchToApprovedAppIfNeeded(requestedApp)
                 if let s = ScopeLock.shared.current, !ScopeLock.shared.isTargetAlive(s) {
                     completion(false, "Locked target “\(s.shortTitle)” is closed or off-screen.")
                 } else {
@@ -452,14 +519,28 @@ final class AgentModel: ObservableObject {
             case .promptAutoAllow(let appName, let secs):
                 self.presentAccessPrompt(appName: appName, isDefaultApp: true, seconds: secs, completion: completion)
             case .promptRequireTouchID(let appName, let secs):
-                self.presentAccessPrompt(appName: appName, isDefaultApp: false, seconds: secs, completion: completion)
+                let isAdditive = ScopeLock.shared.current?.mode == .app
+                let defaultGrace = isAdditive ? (Biometric.remainingGraceSeconds > 0 ? Biometric.remainingGraceSeconds : 900) : 0
+                self.presentAccessPrompt(appName: appName, isDefaultApp: false, seconds: secs, graceSeconds: defaultGrace, additiveSession: true, completion: completion)
             }
         }
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 
-    private func presentAccessPrompt(appName: String, isDefaultApp: Bool, seconds: Int, completion: @escaping (Bool, String?) -> Void) {
-        if let cur = accessPrompt, cur.appName.lowercased() == appName.lowercased() {
+    private func presentAccessPrompt(
+        appName: String,
+        selectedApps: [String]? = nil,
+        isDefaultApp: Bool,
+        seconds: Int,
+        graceSeconds: Int = 0,
+        additiveSession: Bool = true,
+        reasonNote: String = "",
+        completion: @escaping (Bool, String?) -> Void
+    ) {
+        let chosenList = (selectedApps?.isEmpty == false) ? selectedApps! : [appName]
+        if let cur = accessPrompt,
+           cur.appName.lowercased() == appName.lowercased(),
+           cur.selectedApps.map({ $0.lowercased() }) == chosenList.map({ $0.lowercased() }) {
             accessPromptCompletions.append(completion)
             return
         }
@@ -468,10 +549,14 @@ final class AgentModel: ObservableObject {
         }
         accessPrompt = AppAccessPrompt(
             appName: appName,
+            selectedApps: chosenList,
             isDefaultApp: isDefaultApp,
             isManualPicker: false,
             remainingSeconds: seconds,
-            totalSeconds: seconds
+            totalSeconds: seconds,
+            graceSeconds: graceSeconds,
+            additiveSession: additiveSession,
+            reasonNote: reasonNote
         )
         accessPromptCompletions = [completion]
         refreshBadgeVisibility()
@@ -523,23 +608,90 @@ final class AgentModel: ObservableObject {
                     ?? running.first { ($0.localizedName ?? "").lowercased().contains(q) }
             }
 
-            func findOrLaunchAndLock(targetName: String, graceSec: Int, setAsDefault: Bool) {
-                func finishWithApp(_ app: NSRunningApplication) {
+            func resolveOrLaunchApps(names: [String], done: @escaping ([NSRunningApplication], String?) -> Void) {
+                var resolved: [NSRunningApplication] = []
+                func step(_ idx: Int) {
+                    guard generation == self.accessGeneration else { return }
+                    guard !self.stopped else {
+                        done([], "Autopilot stopped.")
+                        return
+                    }
+                    guard idx < names.count else {
+                        done(resolved, resolved.isEmpty ? "No apps could be launched." : nil)
+                        return
+                    }
+                    let targetName = names[idx]
+                    if let app = runningMatch(for: targetName) {
+                        if !resolved.contains(where: { $0.processIdentifier == app.processIdentifier }) {
+                            resolved.append(app)
+                        }
+                        step(idx + 1)
+                        return
+                    }
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                    proc.arguments = ["-g", "-a", targetName]
+                    try? proc.run()
+                    let deadline = Date().addingTimeInterval(4.0)
+                    func poll() {
+                        guard generation == self.accessGeneration else { return }
+                        guard !self.stopped else {
+                            done([], "Autopilot stopped.")
+                            return
+                        }
+                        if let app = runningMatch(for: targetName) {
+                            if !resolved.contains(where: { $0.processIdentifier == app.processIdentifier }) {
+                                resolved.append(app)
+                            }
+                            step(idx + 1)
+                        } else if Date() >= deadline {
+                            done(resolved, "Could not launch “\(targetName)”.")
+                        } else {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { poll() }
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { poll() }
+                }
+                step(0)
+            }
+
+            func findOrLaunchAndLock(targetNames: [String], graceSec: Int, setAsDefault: Bool, additive: Bool) {
+                self.accessLaunching = true
+                resolveOrLaunchApps(names: targetNames) { apps, err in
+                    guard generation == self.accessGeneration else { return }
                     self.accessLaunching = false
                     self.accessGeneration += 1
-                    _ = ScopeLock.shared.lockToPID(app.processIdentifier, preferWindow: false)
-                    let finalName = app.localizedName ?? targetName
-                    if setAsDefault {
+                    guard !apps.isEmpty, let primary = apps.first else {
+                        let waiters = self.accessPromptCompletions
+                        self.accessPromptCompletions = []
+                        self.accessPrompt = nil
+                        self.refreshBadgeVisibility()
+                        let msg = err ?? "Could not launch “\(targetNames.first ?? "app")”."
+                        self.status = msg
+                        waiters.forEach { $0(false, msg) }
+                        return
+                    }
+                    if additive {
+                        _ = ScopeLock.shared.approveSessionApps(apps)
+                    } else {
+                        _ = ScopeLock.shared.lockToPID(primary.processIdentifier, preferWindow: false)
+                    }
+                    let finalName = primary.localizedName ?? (targetNames.first ?? "App")
+                    let allNames = apps.compactMap { $0.localizedName }.joined(separator: ", ")
+                    if setAsDefault && targetNames.count == 1 {
                         SafetyStore.confirm(defaultApp: finalName)
                         self.defaultAllowedApp = finalName
                     }
                     if graceSec > 0 {
-                        Biometric.armPublishingGrace(seconds: graceSec, forPID: app.processIdentifier, appName: finalName)
+                        Biometric.armPublishingGraceForApps(
+                            seconds: graceSec,
+                            apps: apps.map { ($0.processIdentifier, $0.bundleIdentifier ?? "", $0.localizedName ?? "") }
+                        )
                     }
                     Journal.shared.log(
-                        heard: "access_gate",
-                        action: auto ? "auto_allow_5s" : "user_allow",
-                        target: finalName,
+                        heard: targetNames.count > 1 ? "preflight" : "access_gate",
+                        action: auto ? "auto_allow_3s" : "user_allow",
+                        target: allNames.isEmpty ? finalName : allNames,
                         result: "locked"
                     )
                     let waiters = self.accessPromptCompletions
@@ -548,54 +700,21 @@ final class AgentModel: ObservableObject {
                     self.refreshBadgeVisibility()
                     waiters.forEach { $0(true, nil) }
                 }
-
-                self.accessLaunching = true
-                if let app = runningMatch(for: targetName) {
-                    finishWithApp(app)
-                    return
-                }
-
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                proc.arguments = ["-a", targetName]
-                try? proc.run()
-                let deadline = Date().addingTimeInterval(3.5)
-                func poll() {
-                    guard generation == self.accessGeneration else { return }   // cancelled while launching
-                    guard !self.stopped else {
-                        self.denyAccessPrompt(reason: "Autopilot stopped.")
-                        return
-                    }
-                    if let app = runningMatch(for: targetName) {
-                        finishWithApp(app)
-                    } else if Date() >= deadline {
-                        self.accessLaunching = false
-                        self.accessGeneration += 1
-                        let waiters = self.accessPromptCompletions
-                        self.accessPromptCompletions = []
-                        self.accessPrompt = nil
-                        self.refreshBadgeVisibility()
-                        let err = "Could not launch “\(targetName)”."
-                        self.status = err
-                        waiters.forEach { $0(false, err) }
-                    } else {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { poll() }
-                    }
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { poll() }
             }
 
-            if prompt.isDefaultApp && !requireTouchID && prompt.graceSeconds == 0 && !prompt.isManualPicker && (prompt.totalSeconds > 0 || auto) {
-                findOrLaunchAndLock(targetName: prompt.appName, graceSec: 0, setAsDefault: false)   // already the default
+            let targetList = prompt.selectedApps.isEmpty ? [prompt.appName] : prompt.selectedApps
+            if prompt.isDefaultApp && targetList.count == 1 && !requireTouchID && prompt.graceSeconds == 0 && !prompt.isManualPicker && (prompt.totalSeconds > 0 || auto) {
+                findOrLaunchAndLock(targetNames: targetList, graceSec: 0, setAsDefault: false, additive: prompt.additiveSession)
             } else {
                 self.accessTouchIDPending = true
-                Biometric.require(reason: "allow Autopilot access to \(prompt.appName)") { [weak self] ok in
+                let label = targetList.count > 1 ? "\(targetList.count) apps (\(targetList.joined(separator: ", ")))" : prompt.appName
+                Biometric.require(reason: "allow Autopilot access to \(label)") { [weak self] ok in
                     guard let self = self, generation == self.accessGeneration else { return }
                     self.accessTouchIDPending = false
                     if ok && !self.stopped {
-                        findOrLaunchAndLock(targetName: prompt.appName, graceSec: prompt.graceSeconds, setAsDefault: prompt.makeDefault)
+                        findOrLaunchAndLock(targetNames: targetList, graceSec: prompt.graceSeconds, setAsDefault: prompt.makeDefault, additive: prompt.additiveSession)
                     } else {
-                        let reason = prompt.isManualPicker ? "Touch ID declined." : "Touch ID declined for “\(prompt.appName)”."
+                        let reason = prompt.isManualPicker ? "Touch ID declined." : "Touch ID declined for “\(label)”."
                         self.denyAccessPrompt(reason: reason)
                     }
                 }
@@ -1291,6 +1410,70 @@ final class AgentModel: ObservableObject {
                         ScopeLock.shared.lockToPID(pid_t(pidVal), preferWindow: preferWin, windowTitleSubstring: win)
                     }
                 }
+            case "preflight":
+                var rawApps: [String] = []
+                if let arr = dict["apps"] as? [String] {
+                    rawApps = arr
+                } else if let str = dict["app"] as? String {
+                    rawApps = str.split(separator: ",").map(String.init)
+                }
+                var seen = Set<String>()
+                let apps = rawApps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
+                    !$0.isEmpty && seen.insert($0.lowercased()).inserted
+                }
+                guard !apps.isEmpty else {
+                    reply(Self.jsonLine(["ok": false, "error": "Provide 'apps' list for preflight."]))
+                    return
+                }
+                if let blocked = apps.first(where: { Guard.isNeverApp(bundleID: "", appName: $0) }) {
+                    reply(Self.jsonLine(["ok": false, "blocked": true, "error": "Blocked for safety: “\(blocked)” is a protected app."]))
+                    return
+                }
+                if ScopeLock.shared.current?.mode == .window {
+                    reply(Self.jsonLine(["ok": false, "blocked": true, "error": "Cannot run multi-app preflight while locked to a single window. Unlock window scope first."]))
+                    return
+                }
+                let rawMinutes = (dict["grace_minutes"] as? Int) ?? Int("\(dict["grace_minutes"] ?? "")") ?? 15
+                let clampedMinutes = min(max(rawMinutes, 0), AgentModel.maxCustomTouchIDGraceMinutes)
+                let requestedGraceSec = clampedMinutes * 60
+                let reason = (dict["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    guard !self.stopped else {
+                        reply(Self.jsonLine(["ok": false, "error": "Autopilot is stopped."]))
+                        return
+                    }
+                    let allApproved = apps.allSatisfy { !self.defaultSafariOnly || ScopeLock.shared.findApprovedRunningApp($0) != nil }
+                    let graceSatisfied = requestedGraceSec == 0 || Biometric.remainingGraceSeconds >= min(requestedGraceSec, 60)
+                    if allApproved && graceSatisfied {
+                        reply(Self.jsonLine([
+                            "ok": true,
+                            "preflight": true,
+                            "alreadyApproved": true,
+                            "publishingGraceSeconds": Biometric.remainingGraceSeconds,
+                            "scopeLock": ScopeLock.shared.statusDict
+                        ]))
+                        return
+                    }
+                    self.presentAccessPrompt(
+                        appName: apps[0],
+                        selectedApps: apps,
+                        isDefaultApp: false,
+                        seconds: 45,
+                        graceSeconds: requestedGraceSec,
+                        additiveSession: true,
+                        reasonNote: reason
+                    ) { granted, err in
+                        var out: [String: Any] = [
+                            "ok": granted,
+                            "preflight": true,
+                            "publishingGraceSeconds": Biometric.remainingGraceSeconds,
+                            "scopeLock": ScopeLock.shared.statusDict
+                        ]
+                        if !granted { out["blocked"] = true; out["error"] = err ?? "Preflight declined." }
+                        reply(Self.jsonLine(out))
+                    }
+                }
             case "unlock":
                 DispatchQueue.main.async { [weak self] in
                     self?.confirmScopeChange("let a local program remove Autopilot's scope lock", reply: reply) {
@@ -1517,22 +1700,26 @@ final class AgentModel: ObservableObject {
         let graceLabelOK = Biometric.formattedGrace(3600) == "60m" && Biometric.formattedGrace(14400) == "4h" && Biometric.formattedGrace(18000) == "5h" && Biometric.formattedGrace(9000) == "2h 30m" && Biometric.formattedGrace(45) == "45s" && AgentModel.parseGraceMinutes("4h") == 240 && AgentModel.parseGraceMinutes("2h 30m") == 150 && AgentModel.parseGraceMinutes("4ч") == 240 && AgentModel.parseGraceMinutes("2ч 30м") == 150 && AgentModel.parseGraceMinutes("9ч") == 300 && Guard.isNeverApp(bundleID: "", appName: "Keychain Access")
         out.append(["name": "publishing_grace_and_upload_guard", "ok": gracePubOK && graceDelBlocked && graceTermBlocked && dialogRightBlocked && dialogPdfRisky && dialogPdfNoGrace && dialogMp4Medium && graceLabelOK])
 
-        // 10. Default app + 5s access policy
+        // 10. Default app + 3s access policy + additive app session
         let safariScope = ScopeTarget(mode: .app, pid: 2359, bundleID: "com.apple.Safari", appName: "Safari", windowTitle: "", windowID: nil)
-        let pol1 = AgentModel.evaluateAccessDecision(requestedApp: nil, scope: nil, defaultSafariOnly: true, defaultApp: "Safari") == .promptAutoAllow(appName: "Safari", seconds: 5)
-        let pol2 = AgentModel.evaluateAccessDecision(requestedApp: nil, scope: nil, defaultSafariOnly: true, defaultApp: "Final Cut Pro") == .promptAutoAllow(appName: "Final Cut Pro", seconds: 5)
-        let pol3 = AgentModel.evaluateAccessDecision(requestedApp: "Final Cut Pro", scope: nil, defaultSafariOnly: true, defaultApp: "Final Cut Pro") == .promptAutoAllow(appName: "Final Cut Pro", seconds: 5)
-        let pol4 = AgentModel.evaluateAccessDecision(requestedApp: "Notes", scope: nil, defaultSafariOnly: true, defaultApp: "Safari") == .promptRequireTouchID(appName: "Notes", timeoutSeconds: 15)
+        let winScope = ScopeTarget(mode: .window, pid: 2359, bundleID: "com.apple.Safari", appName: "Safari", windowTitle: "Tab", windowID: 123)
+        let notesApproved = [ScopeLock.ApprovedApp(pid: 9001, bundleID: "com.apple.Notes", appName: "Notes")]
+        let pol1 = AgentModel.evaluateAccessDecision(requestedApp: nil, scope: nil, defaultSafariOnly: true, defaultApp: "Safari") == .promptAutoAllow(appName: "Safari", seconds: 3)
+        let pol2 = AgentModel.evaluateAccessDecision(requestedApp: nil, scope: nil, defaultSafariOnly: true, defaultApp: "Final Cut Pro") == .promptAutoAllow(appName: "Final Cut Pro", seconds: 3)
+        let pol3 = AgentModel.evaluateAccessDecision(requestedApp: "Final Cut Pro", scope: nil, defaultSafariOnly: true, defaultApp: "Final Cut Pro") == .promptAutoAllow(appName: "Final Cut Pro", seconds: 3)
+        let pol4 = AgentModel.evaluateAccessDecision(requestedApp: "Notes", scope: nil, defaultSafariOnly: true, defaultApp: "Safari") == .promptRequireTouchID(appName: "Notes", timeoutSeconds: 30)
         let pol5: Bool = {
             if case .deny = AgentModel.evaluateAccessDecision(requestedApp: "Keychain Access", scope: nil, defaultSafariOnly: true, defaultApp: "Safari") { return true }
             return false
         }()
         let pol6 = AgentModel.evaluateAccessDecision(requestedApp: "Safari", scope: safariScope, defaultSafariOnly: true, defaultApp: "Safari") == .allowImmediately
-        let pol7: Bool = {
-            if case .deny = AgentModel.evaluateAccessDecision(requestedApp: "Notes", scope: safariScope, defaultSafariOnly: true, defaultApp: "Safari") { return true }
+        let pol7WinDeny: Bool = {
+            if case .deny = AgentModel.evaluateAccessDecision(requestedApp: "Notes", scope: winScope, defaultSafariOnly: true, defaultApp: "Safari") { return true }
             return false
         }()
-        out.append(["name": "safari_default_access_policy", "ok": pol1 && pol2 && pol3 && pol4 && pol5 && pol6 && pol7])
+        let pol8AppPrompt = AgentModel.evaluateAccessDecision(requestedApp: "Notes", scope: safariScope, defaultSafariOnly: true, defaultApp: "Safari") == .promptRequireTouchID(appName: "Notes", timeoutSeconds: 30)
+        let pol9AppAllowed = AgentModel.evaluateAccessDecision(requestedApp: "Notes", scope: safariScope, defaultSafariOnly: true, defaultApp: "Safari", approvedApps: notesApproved) == .allowImmediately
+        out.append(["name": "safari_default_access_policy", "ok": pol1 && pol2 && pol3 && pol4 && pol5 && pol6 && pol7WinDeny && pol8AppPrompt && pol9AppAllowed])
 
         let key = ControlServer.makeToken() ?? ""
         let other = ControlServer.makeToken() ?? ""
@@ -1617,7 +1804,11 @@ final class AgentModel: ObservableObject {
         }
         out.append(["name": "resume_gate", "ok": resume() == .countdown && resume(idle: false) == .wait && resume(breaks: 2) == .countdown
             && [resume(app: true), resume(typed: true), resume(bar: true), resume(voice: true), resume(breaks: 3), resume(idle: false, typed: true)].allSatisfy { $0 == .enterOnly }
-            && [0, 1.6, 1.8, 2.8, 3.8].map { AgentLoop.countdownNumber($0) } == [3, 3, 2, 1, 0]])
+            && [0, 0.9, 1.2, 2.0, 2.7].map { AgentLoop.countdownNumber($0) } == [3, 3, 2, 1, 0]])
+        out.append(["name": "ownui_and_scroll_overflow_guards", "ok": OwnUI.validWindowID(NSNotFound) == nil
+            && OwnUI.validWindowID(-1) == nil && OwnUI.validWindowID(123) == 123
+            && ActionRunner.clampedScrollStep(.nan, ticks: 6) == 0
+            && ActionRunner.clampedScrollStep(1e15, ticks: 6) == 32_000])
 
         let spot = CGPoint(x: 10, y: 10)
         func unnamed(_ a: AgentAction, _ target: String = "", drop: String = "") -> Bool { Guard.isUnnamedPress(a, targetLabel: target, dropLabel: drop) }

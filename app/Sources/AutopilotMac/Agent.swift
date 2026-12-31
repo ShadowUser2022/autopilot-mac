@@ -293,7 +293,7 @@ final class AgentLoop {
 
     // MARK: - Pause and resume (mouse yield, talk key, text bar)
     private let yieldIdleDelay: TimeInterval = 2      // before a native fallback takes the pointer
-    private let resumeIdleDelay: TimeInterval = 3     // quiet time before the countdown starts
+    private let resumeIdleDelay: TimeInterval = 1.8   // quiet time before the countdown starts
     private let yieldWaitLimit: TimeInterval = 30
     private let talkWaitLimit: TimeInterval = 120     // an open text bar or recording cannot hold a bridge caller longer
     static let maxCountdownBreaks = 3
@@ -306,9 +306,9 @@ final class AgentLoop {
         return idle ? .countdown : .wait
     }
 
-    /// The number to show and say this far into the countdown; 0 = go. The first one is a whole sentence.
+    /// The number to show and say this far into the countdown; 0 = go.
     static func countdownNumber(_ elapsed: TimeInterval) -> Int {
-        elapsed < 1.7 ? 3 : (elapsed < 2.7 ? 2 : (elapsed < 3.7 ? 1 : 0))
+        elapsed < 1.0 ? 3 : (elapsed < 1.8 ? 2 : (elapsed < 2.6 ? 1 : 0))
     }
 
     private func pauseOnYield() {
@@ -436,7 +436,7 @@ final class AgentLoop {
             let number = Self.countdownNumber(elapsed)
             if number == 0 {
                 pause = p
-                if Speaker.isSpeaking && elapsed < 6 { return true }   // let the last number finish
+                Speaker.stop()
                 resumeNow(byHand: false)
                 return false
             }
@@ -760,10 +760,11 @@ final class AgentLoop {
                     return
                 }
 
-                // Risky actions: highlight target for 0.6s, then prompt strict Touch ID directly (or use active publishing grace)
+                // Risky actions: highlight target briefly, then prompt strict Touch ID directly (or use active publishing grace)
                 if risk == .risky {
-                    let graceEligible = !unnamed && Guard.canUsePublishingGrace(act, targetLabel: guardLabel, windowTitle: guardWindow, appBundleID: bundleID, isInsideFileDialog: hasSheetDialog, focusedRole: focusedRole, targetRole: guardRole)
-                    if graceEligible && Biometric.isGraceActive(forPID: app.processIdentifier) {
+                    let dialogDefaultBtn = hasSheetDialog ? AX.dialogDefaultButtonLabel(for: app.processIdentifier) : nil
+                    let graceEligible = !unnamed && Guard.canUsePublishingGrace(act, targetLabel: guardLabel, windowTitle: guardWindow, appBundleID: bundleID, isInsideFileDialog: hasSheetDialog, focusedRole: focusedRole, targetRole: guardRole, dialogDefaultButton: dialogDefaultBtn)
+                    if graceEligible && Biometric.isGraceActive(forPID: app.processIdentifier, bundleID: bundleID) {
                         let highlightRect = targetEl.flatMap { AX.frame($0) } ?? CGRect(x: cursorPt.x - 24, y: cursorPt.y - 16, width: 48, height: 32)
                         let graceLabel = Biometric.formattedGrace(Biometric.remainingGraceSeconds)
                         if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok {
@@ -771,7 +772,7 @@ final class AgentLoop {
                         }
                         self.agent.voice = .agentThinking("Touch ID grace: \(desc)")
                         self.agent.status = "Touch ID grace (\(graceLabel)): \(desc)"
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                             guard let self = self, t == self.token, !self.agent.stopped else { return }
                             self.agent.clearCallout()
                             self.runConfirmedStep(act: act, el: targetEl, domItem: matchedDOMItem, safariPID: useSafariJS ? app.processIdentifier : nil, cursorPt: cursorPt, bundleID: bundleID, stepTag: stepTag, isContent: labelIsContent, desc: desc, goal: goal, n: n, t: t)
@@ -790,11 +791,12 @@ final class AgentLoop {
                     self.agent.touchIDGraceChoice = 0
                     self.agent.touchIDPromptActive = graceEligible
                     let seq = self.beginPrompt(isLoop: true)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                         guard let self = self, t == self.token, !self.agent.stopped else { return }
                         Biometric.require(
                             reason: "confirm critical step: \(desc)",
                             forPID: graceEligible ? app.processIdentifier : nil,
+                            bundleID: bundleID,
                             graceSeconds: { [weak self] in self?.agent.touchIDGraceChoice ?? 0 }
                         ) { ok in
                             let chosenGrace = self.agent.touchIDGraceChoice
@@ -815,8 +817,12 @@ final class AgentLoop {
                     return
                 }
 
-                // Step-by-step mode, or a SkyDive step that can send / run / submit: wait for Enter
-                if self.agent.executionMode == .stepByStep || Guard.canSubmit(act, focusedRole: focusedRole, targetRole: guardRole) {
+                // Step-by-step mode, or a browser submit step without active grace: wait for Enter
+                let isBrowser = ScopeLock.browserBundleIDs.contains(bundleID.lowercased())
+                let needsBrowserSubmitEnter = isBrowser
+                    && Guard.canSubmit(act, focusedRole: focusedRole, targetRole: guardRole)
+                    && !Biometric.isGraceActive(forPID: app.processIdentifier, bundleID: bundleID)
+                if self.agent.executionMode == .stepByStep || needsBrowserSubmitEnter {
                     self.agent.voice = .agentStep("Step \(n): \(desc) in \(appName)")
                     self.setPending { [weak self] in
                         guard let self = self, t == self.token, !self.agent.stopped else { return }
@@ -828,7 +834,7 @@ final class AgentLoop {
                 // SkyDive Flow mode: glide, check yield, execute, advance
                 self.agent.voice = .agentThinking("SkyDive \(n): \(desc)")
                 let speed = Theme.speeds[min(max(self.agent.speedIndex, 0), Theme.speeds.count - 1)].factor
-                let glideDelay = max(0.32, 0.45 * speed)
+                let glideDelay = max(0.12, 0.25 * speed)
                 DispatchQueue.main.asyncAfter(deadline: .now() + glideDelay) { [weak self] in
                     guard let self = self, t == self.token, !self.agent.stopped, !UserYieldMonitor.shared.isYielded else { return }
                     self.runConfirmedStep(act: act, el: targetEl, domItem: matchedDOMItem, safariPID: useSafariJS ? app.processIdentifier : nil, cursorPt: cursorPt, bundleID: bundleID, stepTag: stepTag, isContent: labelIsContent, desc: desc, goal: goal, n: n, t: t)
@@ -884,7 +890,7 @@ final class AgentLoop {
                     Speaker.say(note)
                 }
                 self.agent.voice = .agentThinking(note)
-                let settle = self.agent.executionMode == .skydiveFlow ? 0.55 : 0.95
+                let settle = self.agent.executionMode == .skydiveFlow ? 0.28 : 0.85
                 DispatchQueue.main.asyncAfter(deadline: .now() + settle) {
                     self.step(goal, n + 1, t)
                 }
@@ -971,7 +977,7 @@ final class AgentLoop {
         var captureRect: CGRect? = nil
         var reply: String? = nil
         if agent.screenToCloud, CGPreflightScreenCaptureAccess(),
-           let som = annotateScreenshot(items: limited, screen: screen) {
+           let som = annotateScreenshot(items: limited, screen: screen, targetPID: pinnedApp?.processIdentifier) {
             captureRect = som.rect
             let (t, e) = Brain.askWithImage(prompt + "\nAn annotated screenshot with numbered [id] badges is attached.", jpeg: som.jpeg, json: true, cancel: cancel)
             reply = t; error = e
@@ -1068,12 +1074,12 @@ final class AgentLoop {
         if let s = ScopeLock.shared.current, s.mode == .window {
             win = ScopeLock.shared.matchingAXWindow(in: root, scope: s)
         } else {
-            win = AX.element(root, kAXFocusedWindowAttribute) ?? AX.element(root, kAXMainWindowAttribute)
+            win = AX.element(root, kAXFocusedWindowAttribute) ?? AX.element(root, kAXMainWindowAttribute) ?? AX.firstStandardWindow(in: root)
         }
         let winTitle = win.flatMap { AX.string($0, kAXTitleAttribute) } ?? (ScopeLock.shared.current?.windowTitle ?? "")
         guard let winEl = win else {
             if let s = ScopeLock.shared.current, s.mode == .window, let lb = ScopeLock.shared.liveWindowBounds(for: s) {
-                return (ocrItems(lb), winTitle)
+                return (ocrItems(lb, targetPID: app.processIdentifier), winTitle)
             }
             return (out, winTitle)
         }
@@ -1109,7 +1115,7 @@ final class AgentLoop {
         }
 
         if found.count < 12 {
-            let ocr = ocrItems(ScopeLock.shared.liveWindowBounds() ?? AX.frame(winEl)).filter { o in
+            let ocr = ocrItems(ScopeLock.shared.liveWindowBounds() ?? AX.frame(winEl), targetPID: app.processIdentifier).filter { o in
                 let mid = CGPoint(x: o.frame.midX, y: o.frame.midY)
                 return !found.contains { $0.frame.insetBy(dx: -4, dy: -4).contains(mid) }
             }
@@ -1197,8 +1203,8 @@ final class AgentLoop {
     }
 
     /// Draws numbered Set-of-Marks badges onto an in-memory screenshot (never touches disk).
-    private func annotateScreenshot(items: [Item], screen: NSScreen?) -> (jpeg: Data, rect: CGRect)? {
-        guard let shot = ScreenGrab.capture(maxWidth: 1280) else { return nil }
+    private func annotateScreenshot(items: [Item], screen: NSScreen?, targetPID: pid_t? = nil) -> (jpeg: Data, rect: CGRect)? {
+        guard let shot = ScreenGrab.capture(maxWidth: 1280, targetPID: targetPID) else { return nil }
         let capRect = shot.captureRect
         let plain = shot.jpeg.map { (jpeg: $0, rect: capRect) }
         guard capRect.width > 1, capRect.height > 1 else { return plain }
@@ -1256,12 +1262,12 @@ final class AgentLoop {
         return rep?.representation(using: .jpeg, properties: [.compressionFactor: 0.78]).map { (jpeg: $0, rect: capRect) } ?? plain
     }
 
-    private func ocrItems(_ window: CGRect?) -> [Item] {
+    private func ocrItems(_ window: CGRect?, targetPID: pid_t? = nil) -> [Item] {
         guard CGPreflightScreenCaptureAccess() else { CGRequestScreenCaptureAccess(); return [] }
         guard let screen = NSScreen.active ?? NSScreen.main else { return [] }
         var cgImage: CGImage? = nil
         var capRect: CGRect? = nil
-        if let shot = ScreenGrab.capture(maxWidth: nil) {
+        if let shot = ScreenGrab.capture(maxWidth: nil, targetPID: targetPID) {
             cgImage = shot.cgImage
             capRect = shot.captureRect
         }
@@ -1321,13 +1327,16 @@ final class AgentLoop {
                 return ["ok": false, "blocked": true, "error": "Locked target “\(s.shortTitle)” is closed or off-screen."]
             }
         }
+        _ = ScopeLock.shared.switchToApprovedAppIfNeeded(appName)
         let candidate = resolveTargetApp(appName, activate: false)
         let useSafariJS = canUseSafariJS(for: candidate)
-        let needFocus = !useSafariJS && ((appName != nil && !appName!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || ScopeLock.shared.isLocked)
+        let hasWindow = candidate.map { !$0.isHidden && ScopeLock.hasVisibleOnScreenWindow(pid: $0.processIdentifier) } ?? false
+        let needFocus = !useSafariJS && candidate != nil && !hasWindow
         guard let app = resolveTargetApp(appName, activate: needFocus) else {
             return ["ok": false, "error": appName == nil ? "No frontmost application." : "App not running: \(appName!)"]
         }
-        if needFocus { Thread.sleep(forTimeInterval: 0.22) }
+        DispatchQueue.main.async { AgentModel.shared.status = "Capturing \(app.localizedName ?? "app")…" }
+        if needFocus { Thread.sleep(forTimeInterval: 0.12) }
         let (items, winTitle) = collect(app)
         let limited = Array(items.prefix(60))
         if showOverlay {
@@ -1336,7 +1345,7 @@ final class AgentLoop {
             }
         }
         let screen = NSScreen.active ?? NSScreen.main
-        let jpeg = CGPreflightScreenCaptureAccess() ? annotateScreenshot(items: limited, screen: screen)?.jpeg : nil
+        let jpeg = CGPreflightScreenCaptureAccess() ? annotateScreenshot(items: limited, screen: screen, targetPID: app.processIdentifier)?.jpeg : nil
         let encoded: [[String: Any]] = limited.enumerated().map { idx, it in
             [
                 "id": idx + 1,
@@ -1371,13 +1380,16 @@ final class AgentLoop {
                 return ["ok": false, "blocked": true, "error": "Locked target “\(s.shortTitle)” is closed or off-screen."]
             }
         }
+        _ = ScopeLock.shared.switchToApprovedAppIfNeeded(appName)
         let candidate = resolveTargetApp(appName, activate: false)
         let useSafariJS = canUseSafariJS(for: candidate)
-        let needFocus = !useSafariJS && ((appName != nil && !appName!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || ScopeLock.shared.isLocked)
+        let hasWindow = candidate.map { !$0.isHidden && ScopeLock.hasVisibleOnScreenWindow(pid: $0.processIdentifier) } ?? false
+        let needFocus = !useSafariJS && candidate != nil && !hasWindow
         guard let app = resolveTargetApp(appName, activate: needFocus) else {
             return ["ok": false, "error": appName == nil ? "No frontmost application." : "App not running: \(appName!)"]
         }
-        if needFocus { Thread.sleep(forTimeInterval: 0.22) }
+        DispatchQueue.main.async { AgentModel.shared.status = "Inspecting \(app.localizedName ?? "app")…" }
+        if needFocus { Thread.sleep(forTimeInterval: 0.12) }
         let (items, winTitle) = collect(app)
         let encoded: [[String: Any]] = items.enumerated().map { idx, it in
             [
@@ -1413,11 +1425,13 @@ final class AgentLoop {
                 return ["ok": false, "blocked": true, "error": "Locked target “\(s.shortTitle)” is closed or off-screen."]
             }
         }
+        _ = ScopeLock.shared.switchToApprovedAppIfNeeded(appName)
         let candidate = resolveTargetApp(appName, activate: false)
         let useSafariJS = canUseSafariJS(for: candidate)
-        let needFocus = !useSafariJS && ((appName != nil && !appName!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || ScopeLock.shared.isLocked)
+        let hasWindow = candidate.map { !$0.isHidden && ScopeLock.hasVisibleOnScreenWindow(pid: $0.processIdentifier) } ?? false
+        let needFocus = !useSafariJS && candidate != nil && !hasWindow
         let app = resolveTargetApp(appName, activate: needFocus)
-        if needFocus { Thread.sleep(forTimeInterval: 0.2) }
+        if needFocus { Thread.sleep(forTimeInterval: 0.12) }
 
         let pick = (dict["pick"] as? Int) ?? Int("\(dict["pick"] ?? "")")
         var rect: CGRect? = nil
@@ -1474,6 +1488,7 @@ final class AgentLoop {
             guard !goal.isEmpty else { completion(["ok": false, "error": "Missing goal"]); return }
             let ctx = (dict["context"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let appName = (dict["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = ScopeLock.shared.switchToApprovedAppIfNeeded(appName)
             if let s = ScopeLock.shared.current {
                 if !ScopeLock.shared.matchesLockedApp(appName, scope: s) {
                     completion(["ok": false, "blocked": true, "error": "Blocked by Scope Lock: locked to “\(s.shortTitle)”."])
@@ -1605,6 +1620,7 @@ final class AgentLoop {
             }
 
             let appName = dict["app"] as? String
+            _ = ScopeLock.shared.switchToApprovedAppIfNeeded(appName)
             if let s = ScopeLock.shared.current {
                 if !ScopeLock.shared.matchesLockedApp(appName, scope: s) {
                     completion(["ok": false, "blocked": true, "error": "Blocked by Scope Lock: locked to “\(s.shortTitle)”."])
@@ -1625,7 +1641,7 @@ final class AgentLoop {
                 return
             }
             let wasFront = (app != nil && preFrontPID == app?.processIdentifier)
-            let delay: Double = (needFocus && !wasFront) ? 0.22 : 0.0
+            let delay: Double = (needFocus && !wasFront) ? 0.10 : 0.0
 
             // `items` is the fresh list for `pick`, empty when the action has none.
             let proceed: ([Item], String) -> Void = { [weak self] items, collectedTitle in
@@ -1776,8 +1792,9 @@ final class AgentLoop {
                 }
 
                 if risk == .risky {
-                    let graceEligible = !unnamed && Guard.canUsePublishingGrace(act, targetLabel: guardLabel, windowTitle: winTitle, appBundleID: bundleID, isInsideFileDialog: hasSheetDialog, focusedRole: focusedRole, targetRole: guardRole)
-                    if graceEligible && Biometric.isGraceActive(forPID: app?.processIdentifier) {
+                    let dialogDefaultBtn = hasSheetDialog ? AX.dialogDefaultButtonLabel(for: app?.processIdentifier) : nil
+                    let graceEligible = !unnamed && Guard.canUsePublishingGrace(act, targetLabel: guardLabel, windowTitle: winTitle, appBundleID: bundleID, isInsideFileDialog: hasSheetDialog, focusedRole: focusedRole, targetRole: guardRole, dialogDefaultButton: dialogDefaultBtn)
+                    if graceEligible && Biometric.isGraceActive(forPID: app?.processIdentifier, bundleID: bundleID) {
                         let graceLabel = Biometric.formattedGrace(Biometric.remainingGraceSeconds)
                         let highlightRect = targetEl.flatMap { AX.frame($0) } ?? CGRect(x: cursorPt.x - 24, y: cursorPt.y - 16, width: 48, height: 32)
                         if !useSafariJS || ScopeLock.shared.validatePoint(cursorPt).ok {
@@ -1785,7 +1802,7 @@ final class AgentLoop {
                         }
                         self.agent.voice = .agentThinking("Touch ID grace: \(desc)")
                         self.agent.status = "Touch ID grace (\(graceLabel)): \(desc)"
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                             guard let self = self, !self.agent.stopped, !gate.isCancelled else {
                                 completion(stoppedReply)
                                 return
@@ -1809,7 +1826,7 @@ final class AgentLoop {
                     self.agent.touchIDGraceChoice = 0
                     self.agent.touchIDPromptActive = graceEligible
                     let seq = self.beginPrompt(isLoop: false)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                         guard let self = self, !self.agent.stopped, !gate.isCancelled else {
                             self?.endPrompt(seq)
                             completion(["ok": false, "stopped": true, "error": "Stopped before Touch ID."])
@@ -1818,6 +1835,7 @@ final class AgentLoop {
                         Biometric.require(
                             reason: "confirm critical action: \(desc)",
                             forPID: graceEligible ? app?.processIdentifier : nil,
+                            bundleID: bundleID,
                             graceSeconds: { [weak self] in self?.agent.touchIDGraceChoice ?? 0 }
                         ) { ok in
                             let chosenGrace = self.agent.touchIDGraceChoice
@@ -1836,7 +1854,11 @@ final class AgentLoop {
                     return
                 }
 
-                if self.agent.executionMode == .stepByStep || Guard.canSubmit(act, focusedRole: focusedRole, targetRole: guardRole) {
+                let isBrowser = ScopeLock.browserBundleIDs.contains(bundleID.lowercased())
+                let needsBrowserSubmitEnter = isBrowser
+                    && Guard.canSubmit(act, focusedRole: focusedRole, targetRole: guardRole)
+                    && !Biometric.isGraceActive(forPID: app?.processIdentifier, bundleID: bundleID)
+                if self.agent.executionMode == .stepByStep || needsBrowserSubmitEnter {
                     // A running goal owns Enter; taking it over would leave that loop stuck.
                     guard !self.isActive else {
                         completion(["ok": false, "error": "A goal is running and this action needs Enter. Try again after it ends."])
@@ -1855,7 +1877,7 @@ final class AgentLoop {
 
                 // SkyDive Flow
                 self.agent.status = "MCP: \(desc)"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { performNow() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { performNow() }
             }
 
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in

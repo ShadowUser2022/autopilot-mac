@@ -103,11 +103,16 @@ enum OwnUI {
         return false
     }
 
+    static func validWindowID(_ windowNumber: Int) -> CGWindowID? {
+        guard windowNumber > 0, let wid = CGWindowID(exactly: windowNumber) else { return nil }
+        return wid
+    }
+
     private static func surfaces(at p: CGPoint) -> [Surface] {
         var out: [Surface] = []
         var known = Set<CGWindowID>()
         for w in NSApp.windows {
-            if w.windowNumber > 0 { known.insert(CGWindowID(w.windowNumber)) }
+            if let wid = Self.validWindowID(w.windowNumber) { known.insert(wid) }
             var r = w.frame
             if let pad = (w.contentView as? HitPadded)?.hitInsets {   // shadow margins let clicks through
                 r = CGRect(x: r.minX + pad.left, y: r.minY + pad.bottom,
@@ -409,6 +414,12 @@ enum ActionRunner {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { step(1) }
     }
 
+    static func clampedScrollStep(_ delta: Double, ticks: Int) -> Int32 {
+        guard delta.isFinite, ticks > 0 else { return 0 }
+        let perTick = (delta / Double(ticks)).rounded()
+        return Int32(min(max(perTick, -32_000), 32_000))
+    }
+
     static func scroll(at p: CGPoint?, dx: Double, dy: Double, app bundleID: String,
                        abortCheck: @escaping () -> Bool = { false }, completion: @escaping (Bool) -> Void) {
         let done = clearingPlate([p ?? OwnUI.quartz(NSEvent.mouseLocation)], completion)
@@ -420,8 +431,8 @@ enum ActionRunner {
                 post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .left))
             }
             let ticks = 6
-            let stepY = Int32((dy == 0 && dx == 0 ? -360 : dy) / Double(ticks))
-            let stepX = Int32(dx / Double(ticks))
+            let stepY = clampedScrollStep(dy == 0 && dx == 0 ? -360 : dy, ticks: ticks)
+            let stepX = clampedScrollStep(dx, ticks: ticks)
             func tick(_ i: Int) {
                 if AgentModel.shared.stopped || abortCheck() { done(false); return }
                 if i >= ticks { done(true); return }

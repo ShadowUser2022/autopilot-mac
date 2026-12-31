@@ -225,7 +225,7 @@ enum Brain {
             let suffix = json ? "\nReply with the JSON only." : "\nReply in plain text only."
             var args = ["--mode", "plan", "--output-format", "text", "--add-dir", shotDir.path]
             args += m.isEmpty ? ["--effort", effort] : ["--model", m]
-            args += ["-p", "Inspect the screenshot image file at \(shotFile.path) using view_file, then answer.\n" + prompt + suffix]
+            args += ["-p", "Inspect \(shotFile.path) once using view_file, then answer immediately.\n" + prompt + suffix]
             p.arguments = args
             p.currentDirectoryURL = shotDir
             registerActiveProcess(p)

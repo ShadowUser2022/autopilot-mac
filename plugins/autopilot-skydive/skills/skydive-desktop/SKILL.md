@@ -47,6 +47,7 @@ Call `autopilot_run_task(goal, context, app, max_steps)` when the user wants Aut
 
 ## 5. Window & App Scope Lock (`autopilot_scope`)
 
+- **Preflight multi-app approval:** Whenever a task touches non-default or multiple macOS apps (e.g. `["Final Cut Pro", "Finder"]`), call `autopilot_scope(action: "preflight", apps: [...], grace_minutes: 60, reason: "...")` **once upfront** so the user confirms once with Touch ID instead of being interrupted mid-task.
 - Use `autopilot_scope(action: "pick")` to open the native macOS `SCContentSharingPicker` (with the purple window-sharing indicator), or `lock_front` / `lock_app` to lock Autopilot strictly to a single window or app.
 - `lock_front`, `lock_app` and `unlock` ask the user for Touch ID. If it is declined, do not retry; report it.
 - Use `autopilot_scope(action: "status")` to inspect the active lock and `unlock` to return to full-Mac mode. Under a lock, `AX`, screenshots, clicks, and global shortcuts outside the locked target are blocked in code.

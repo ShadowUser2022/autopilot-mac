@@ -112,6 +112,33 @@ enum AX {
         return start
     }
     static func pid(_ el: AXUIElement) -> pid_t { var p: pid_t = 0; AXUIElementGetPid(el, &p); return p }
+    static func firstStandardWindow(in appRoot: AXUIElement) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appRoot, kAXWindowsAttribute as CFString, &ref) == .success,
+              let wins = ref as? [AXUIElement] else { return nil }
+        return wins.first { w in
+            guard (string(w, kAXRoleAttribute) ?? "") == "AXWindow",
+                  let f = frame(w) else { return false }
+            return f.width > 80 && f.height > 60
+        }
+    }
+    static func dialogDefaultButtonLabel(for pid: pid_t?) -> String? {
+        guard let pid = pid else { return nil }
+        let appAX = AXUIElementCreateApplication(pid)
+        guard let fw = element(appAX, kAXFocusedWindowAttribute) ?? element(appAX, kAXMainWindowAttribute) else { return nil }
+        var sheetsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(fw, "AXSheets" as CFString, &sheetsRef) == .success,
+           let sheet = (sheetsRef as? [AXUIElement])?.first,
+           let btn = element(sheet, kAXDefaultButtonAttribute) {
+            let l = label(btn).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !l.isEmpty { return l }
+        }
+        if let btn = element(fw, kAXDefaultButtonAttribute) {
+            let l = label(btn).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !l.isEmpty { return l }
+        }
+        return nil
+    }
 }
 
 /// Records your clicks, replays them step by step. Default is DRY-RUN: it only shows where it would click.
