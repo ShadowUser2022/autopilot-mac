@@ -75,6 +75,7 @@ struct AutopilotApp: App {
             }
             Divider()
             Menu("More") {
+                Toggle("Show top bar", isOn: $agent.showTopBar)
                 Toggle("Show cursor", isOn: $agent.cursorVisible)
                 if Theme.showDemoTour { Button("Demo tour") { agent.demo() }.disabled(agent.stopped) }
                 Divider()

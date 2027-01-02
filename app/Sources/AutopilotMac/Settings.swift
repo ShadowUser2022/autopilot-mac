@@ -274,7 +274,7 @@ struct SettingsView: View {
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous).fill(LinearGradient(colors: [Color(white: 0.14), Color(white: 0.05)], startPoint: .top, endPoint: .bottom))
-                    Image(systemName: "cursorarrow").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color(red: 0.5, green: 0.9, blue: 1))
+                    Image(systemName: "cursorarrow").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color(Theme.accentA))
                 }.frame(width: 30, height: 30).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.16)))
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Autopilot").font(.system(size: 13, weight: .semibold))
@@ -315,6 +315,15 @@ struct SettingsView: View {
                         ForEach(Theme.speeds.indices, id: \.self) { Text(Theme.speeds[$0].name).tag($0) }
                     }.labelsHidden().frame(width: 130)
                 }
+                SettingRow(symbol: "menubar.rectangle", title: "Show top bar", subtitle: "Compact floating bar with dictation and stop controls") {
+                    Toggle("", isOn: $agent.showTopBar).labelsHidden().toggleStyle(.switch)
+                }
+                SettingRow(symbol: "tag", title: "Show cursor label", subtitle: "Displays the small “Autopilot” pill beside the pointer") {
+                    Toggle("", isOn: $agent.showTag).labelsHidden().toggleStyle(.switch)
+                }
+                SettingRow(symbol: "keyboard", title: "Show shortcut hints", subtitle: "Extra key cheat-sheet pills below the top bar", divider: false) {
+                    Toggle("", isOn: $agent.showHints).labelsHidden().toggleStyle(.switch)
+                }
             }
         case .shortcuts:
             Card {
@@ -352,8 +361,13 @@ struct SettingsView: View {
                         ForEach(s.whisperModels, id: \.self) { Text(($0 as NSString).lastPathComponent).tag($0) }
                     }.labelsHidden().frame(width: 190)
                 }
-                SettingRow(symbol: "globe", title: "Language", subtitle: "Commands are English only", divider: false) {
-                    Text("English").foregroundStyle(.secondary)
+                SettingRow(symbol: "globe", title: "Language", subtitle: "Speech recognition language for dictation & voice", divider: false) {
+                    Picker("", selection: $s.whisperLang) {
+                        Text("Auto (EN / UK / RU)").tag("auto")
+                        Text("English").tag("en")
+                        Text("Ukrainian").tag("uk")
+                        Text("Russian").tag("ru")
+                    }.labelsHidden().frame(width: 190)
                 }
             }
         case .commands:

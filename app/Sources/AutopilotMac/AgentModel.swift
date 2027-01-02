@@ -62,6 +62,12 @@ final class AgentModel: ObservableObject {
     @Published var showTag = UserDefaults.standard.object(forKey: "showTag") as? Bool ?? Theme.showTag {
         didSet { UserDefaults.standard.set(showTag, forKey: "showTag"); applySettings() }
     }
+    @Published var showTopBar = UserDefaults.standard.object(forKey: "showTopBar") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showTopBar, forKey: "showTopBar"); refreshBadgeVisibility() }
+    }
+    @Published var showHints = UserDefaults.standard.object(forKey: "showHints") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(showHints, forKey: "showHints"); refreshBadgeVisibility() }
+    }
     @Published var speedIndex = UserDefaults.standard.object(forKey: "speedIndex") as? Int ?? 1 {
         didSet { UserDefaults.standard.set(speedIndex, forKey: "speedIndex"); applySettings() }
     }
@@ -745,7 +751,7 @@ final class AgentModel: ObservableObject {
     }
     func enterPressed() {
         if accessPrompt != nil { approveAccessPrompt(auto: false); return }
-        if case .step = voice { TaskRunner.shared.confirmStep() } else if case .answer = voice { voice = .idle } else if case .agentStep = voice { AgentLoop.shared.confirm() } else if case .suggest = voice { if planGoal != nil { VoiceController.shared.approveAll() } else { VoiceController.shared.choose(0) } } else if case .countdown = voice { VoiceController.shared.countdownNow() } else if voice.isConfirm { VoiceController.shared.confirmYes() }
+        if case .step = voice { TaskRunner.shared.confirmStep() } else if case .answer = voice { voice = .idle } else if case .confirmDictation = voice { VoiceController.shared.confirmDictation() } else if case .agentStep = voice { AgentLoop.shared.confirm() } else if case .suggest = voice { if planGoal != nil { VoiceController.shared.approveAll() } else { VoiceController.shared.choose(0) } } else if case .countdown = voice { VoiceController.shared.countdownNow() } else if voice.isConfirm { VoiceController.shared.confirmYes() }
     }
     private var lastEscAt: Date = .distantPast
     private var escGraceWork: DispatchWorkItem?
@@ -759,7 +765,7 @@ final class AgentModel: ObservableObject {
             return
         }
         lastEscAt = now
-        if case .step = voice { stop() } else if case .agentStep = voice { stop() } else if case .agentThinking = voice { stop() } else if case .answer = voice { voice = .idle } else if case .suggest = voice { voice = .idle } else if case .countdown = voice { VoiceController.shared.cancelCountdown() } else if voice == .listening || voice == .thinking { VoiceController.shared.cancelListening() } else if voice.isConfirm { VoiceController.shared.confirmNo() }
+        if case .step = voice { stop() } else if case .agentStep = voice { stop() } else if case .agentThinking = voice { stop() } else if case .answer = voice { voice = .idle } else if case .confirmDictation = voice { VoiceController.shared.cancelDictation() } else if case .suggest = voice { voice = .idle } else if case .countdown = voice { VoiceController.shared.cancelCountdown() } else if voice == .listening || voice == .thinking { VoiceController.shared.cancelListening() } else if voice.isConfirm { VoiceController.shared.confirmNo() }
         if !stopped {
             GlobalHotKeys.setKeys(enter: false, esc: true, digits: false)
             let w = DispatchWorkItem { [weak self] in
@@ -1121,6 +1127,7 @@ final class AgentModel: ObservableObject {
         case .idle: end()
         case .listening: begin(); cursor.setMode(.listening)
         case .thinking: begin(); cursor.setMode(.thinking)
+        case .confirmDictation: if cursor.isVisible { cursor.setMode(.ask) }
         case .confirm, .confirmTask, .confirmPath, .confirmReveal, .confirmQuit, .confirmURL: begin(); cursor.setMode(.ask)
         case .step: cursor.setMode(.ask)
         case .recording: break
@@ -1185,9 +1192,9 @@ final class AgentModel: ObservableObject {
     func refreshBadgeVisibility() {
         accessWin?.update(visible: accessPrompt != nil && !stopped)
         guard let b = badge, let h = hints else { return }
-        let active = cursorVisible || voice != .idle || touchIDPromptActive || touchIDGraceRemaining > 0
+        let active = showTopBar || cursorVisible || voice != .idle || touchIDPromptActive || touchIDGraceRemaining > 0
         b.update(active: active, stopped: stopped)
-        h.update(active: (cursorVisible || voice != .idle) && !voice.isMessage)
+        h.update(active: showHints && (cursorVisible || voice != .idle) && !voice.isMessage)
         GlobalHotKeys.setKeys(
             enter: (voice.wantsEnter || accessPrompt != nil) && !stopped,
             esc: (voice.wantsEsc || accessPrompt != nil) && !stopped,

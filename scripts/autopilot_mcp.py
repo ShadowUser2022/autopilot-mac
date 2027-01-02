@@ -211,7 +211,7 @@ MCP_TOOLS = [
     },
     {
         "name": "autopilot_act",
-        "description": "Perform a mouse or keyboard action via Autopilot's glowing second cursor and safety gate (click, double_click, right_click, hover, drag, scroll, type, key).",
+        "description": "Perform a mouse or keyboard action via Autopilot's glowing second cursor and safety gate (click, double_click, right_click, hover, drag, scroll, type, key). In background Safari (SafariBridge), 'type' replaces the field value, 'key' supports cmd+a/cmd+v/cmd+down/shift+arrows/delete/return/tab/space/esc in JS, and 'drag' is not supported in the background (it requires native focus). For Rich Text (contenteditable) editors like Reddit, switch to Markdown first (click 'Aa' / formatting options -> 'Switch to Markdown Editor') to edit a plain textarea.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -219,6 +219,7 @@ MCP_TOOLS = [
                 "action": {
                     "type": "string",
                     "enum": ["click", "double_click", "right_click", "hover", "drag", "scroll", "type", "key"],
+                    "description": "Action to perform. In background Safari, avoid 'drag' for text selection; use 'type' or 'key' (and switch Rich Text / contenteditable composers like Reddit to Markdown first).",
                 },
                 "pick": {"type": "integer", "description": "1-based element ID from autopilot_observe"},
                 "expect_label": {"type": "string", "description": "Label observe showed for 'pick'; the action is refused if it changed"},
@@ -226,7 +227,7 @@ MCP_TOOLS = [
                 "y": {"type": "number", "description": "Global Quartz Y coordinate (if pick is omitted)"},
                 "to_x": {"type": "number", "description": "Drag destination X"},
                 "to_y": {"type": "number", "description": "Drag destination Y"},
-                "text": {"type": "string", "description": "Text to type or key combo (e.g. 'cmd+c', 'return')"},
+                "text": {"type": "string", "description": "Text to type (replaces field content in SafariBridge) or key combo (e.g. 'cmd+c', 'cmd+a', 'cmd+v', 'cmd+down', 'shift+down', 'delete', 'return')"},
                 "dx": {"type": "number", "description": "Horizontal scroll delta"},
                 "dy": {"type": "number", "description": "Vertical scroll delta (negative = down, positive = up)"},
                 "reason": {"type": "string", "description": "Short label shown to user"},

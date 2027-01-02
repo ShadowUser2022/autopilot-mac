@@ -642,7 +642,7 @@ final class AgentLoop {
                 if act.kind == .askUser { return self.finish(act.text.isEmpty ? "Need your input to continue." : act.text, status: "needs_user", appName: appName) }
 
                 // A pick that is not in the list the model was shown must not fall through to something else.
-                let listed = min(items.count, 60)
+                let listed = min(items.count, 90)
                 if [ActionKind.click, .doubleClick, .rightClick, .hover, .drag, .type].contains(act.kind),
                    [act.pick, act.toPick].contains(where: { $0.map { $0 < 1 || $0 > listed } ?? false }) {
                     return self.finish("The model picked an element that is not in the list. Stopped.", status: "error", appName: appName)
@@ -712,7 +712,8 @@ final class AgentLoop {
                 }
                 if !scopeCheck.ok {
                     Journal.shared.log(heard: goal, action: act.kind.rawValue, target: act.summary, result: "scope_blocked")
-                    return self.finish("Blocked by Scope Lock: \(scopeCheck.reason)", status: "blocked", appName: appName)
+                    let hint = (useSafariJS && act.kind == .drag) ? " (Drag is not supported in background SafariBridge; use type, key like cmd+a/cmd+down, or Switch to Markdown instead.)" : ""
+                    return self.finish("Blocked by Scope Lock: \(scopeCheck.reason)\(hint)", status: "blocked", appName: appName)
                 }
 
                 if (act.kind == .click || act.kind == .doubleClick || act.kind == .type),
@@ -944,7 +945,7 @@ final class AgentLoop {
     private func decide(goal: String, app: String, windowTitle: String, items: [Item],
                         history: [(plain: String, redacted: String)], steering: [String], screen: NSScreen?,
                         cancel: CancelToken) -> (action: AgentAction?, error: String?) {
-        let limited = Array(items.prefix(60))
+        let limited = Array(items.prefix(90))
         // Cloud brain with screenshots OFF gets control names only. Numbering stays, and Guard keeps the real labels.
         let hide = !Brain.isLocalOnly && !agent.screenToCloud
         let list = limited.enumerated().map {
@@ -970,6 +971,7 @@ final class AgentLoop {
         - For "type": set "pick" (the text field) and "text". Never put a Tab before other text; send "tab" as its own "key" step.
         - For "key": set "text" like "cmd+c", "return", "esc", "tab".
         - For "scroll": negative "dy" scrolls down, positive "dy" scrolls up.
+        - In Safari web pages, never use "drag" to select text ("type" replaces the whole field, and "key" supports "cmd+a", "cmd+v", "cmd+down", "shift+down"). In Rich Text (contenteditable) composers like Reddit, click "Switch to Markdown" / "Markdown Editor" first (click "Aa" / formatting options first if hidden) to edit a plain textarea.
         - If the goal is achieved: {"done": true, "reason": "short summary"}.
         """
 
@@ -1238,9 +1240,9 @@ final class AgentLoop {
             // Bounding box around the detected UI element
             let elemRect = CGRect(x: rectX, y: rectYBottom, width: max(4, rectW), height: max(4, rectH))
             let elemPath = NSBezierPath(roundedRect: elemRect, xRadius: 4, yRadius: 4)
-            NSColor.cyan.withAlphaComponent(0.06).setFill()
+            Theme.glow.withAlphaComponent(0.06).setFill()
             elemPath.fill()
-            NSColor.cyan.withAlphaComponent(0.72).setStroke()
+            Theme.glow.withAlphaComponent(0.72).setStroke()
             elemPath.lineWidth = 1.5
             elemPath.stroke()
 
@@ -1252,7 +1254,7 @@ final class AgentLoop {
             let box = CGRect(x: bx, y: by, width: sz.width + 8, height: sz.height + 2)
             NSColor.black.withAlphaComponent(0.84).setFill()
             NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
-            NSColor.cyan.withAlphaComponent(0.95).setStroke()
+            Theme.glow.withAlphaComponent(0.95).setStroke()
             let strokePath = NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4)
             strokePath.lineWidth = 1
             strokePath.stroke()
@@ -1338,7 +1340,7 @@ final class AgentLoop {
         DispatchQueue.main.async { AgentModel.shared.status = "Capturing \(app.localizedName ?? "app")…" }
         if needFocus { Thread.sleep(forTimeInterval: 0.12) }
         let (items, winTitle) = collect(app)
-        let limited = Array(items.prefix(60))
+        let limited = Array(items.prefix(90))
         if showOverlay {
             DispatchQueue.main.async {
                 AgentModel.shared.showSoMOverlay(limited, duration: 4.5)
@@ -1696,7 +1698,8 @@ final class AgentLoop {
                     scopeCheck = ScopeLock.shared.validateAction(act, targetAppPID: app?.processIdentifier)
                 }
                 if !scopeCheck.ok {
-                    completion(["ok": false, "blocked": true, "error": "Blocked by Scope Lock: \(scopeCheck.reason)"])
+                    let hint = (useSafariJS && act.kind == .drag) ? " (Drag is not supported in background SafariBridge; use type, key like cmd+a/cmd+down, or Switch to Markdown instead.)" : ""
+                    completion(["ok": false, "blocked": true, "error": "Blocked by Scope Lock: \(scopeCheck.reason)\(hint)"])
                     return
                 }
 

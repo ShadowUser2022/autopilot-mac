@@ -89,6 +89,7 @@ final class WhisperServer {
     private let lock = NSLock()
     private var process: Process?
     private var currentModel = ""
+    private var currentLang = ""
     private var ready = false          // the port of the current process has answered
     private let port = 18178
     private var exe: String { NSString(string: "~/whisper.cpp/build/bin/whisper-server").expandingTildeInPath }
@@ -97,20 +98,22 @@ final class WhisperServer {
         let cfg = SharedConfig.read()
         guard (cfg["speech_engine"] as? String ?? "whisper") == "whisper" else { return }
         let model = cfg["whisper_model"] as? String ?? NSString(string: "~/whisper.cpp/models/ggml-small.bin").expandingTildeInPath
-        DispatchQueue.global(qos: .utility).async { _ = self.ensureRunning(model: model) }
+        let rawLang = (cfg["whisper_lang"] as? String ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+        let lang = rawLang.isEmpty ? "auto" : rawLang
+        DispatchQueue.global(qos: .utility).async { _ = self.ensureRunning(model: model, lang: lang) }
     }
 
     func stop() {
         lock.lock(); defer { lock.unlock() }
         if let p = process, p.isRunning { p.terminate() }
-        process = nil; currentModel = ""; ready = false
+        process = nil; currentModel = ""; currentLang = ""; ready = false
     }
 
-    private func ensureRunning(model: String) -> Bool {
+    private func ensureRunning(model: String, lang: String) -> Bool {
         let fm = FileManager.default
         guard fm.isExecutableFile(atPath: exe), fm.fileExists(atPath: model) else { return false }
         lock.lock()
-        if let p = process, p.isRunning, currentModel == model {
+        if let p = process, p.isRunning, currentModel == model, currentLang == lang {
             let isReady = ready
             lock.unlock()
             return isReady || waitUntilReady(p)      // another caller may still be loading it
@@ -118,14 +121,14 @@ final class WhisperServer {
         if let p = process, p.isRunning { p.terminate() }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
-        p.arguments = ["-m", model, "-l", "en", "-nt", "-bs", "1", "-bo", "1", "-sns", "--host", "127.0.0.1", "--port", "\(port)"]
+        p.arguments = ["-m", model, "-l", lang, "-nt", "-bs", "1", "-bo", "1", "-sns", "--host", "127.0.0.1", "--port", "\(port)"]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch {
-            process = nil; currentModel = ""; lock.unlock()
+            process = nil; currentModel = ""; currentLang = ""; lock.unlock()
             return false
         }
-        process = p; currentModel = model; ready = false
+        process = p; currentModel = model; currentLang = lang; ready = false
         lock.unlock()
         return waitUntilReady(p)
     }
@@ -148,8 +151,8 @@ final class WhisperServer {
         return false
     }
 
-    func transcribe(wav: URL, prompt: String, model: String) -> String? {
-        guard ensureRunning(model: model),
+    func transcribe(wav: URL, prompt: String, model: String, lang: String) -> String? {
+        guard ensureRunning(model: model, lang: lang),
               let wavData = try? Data(contentsOf: wav),
               let url = URL(string: "http://127.0.0.1:\(port)/inference") else { return nil }
         let boundary = "AutopilotBoundary-\(UUID().uuidString)"
@@ -203,6 +206,7 @@ enum Speaker {
 
 enum VoiceState: Equatable {
     case idle, listening, thinking
+    case confirmDictation(String)
     case confirm(app: String, heard: String)
     case confirmTask(name: String, heard: String)
     case confirmPath(path: String, heard: String)
@@ -263,6 +267,7 @@ final class VoiceController {
                            "термінал": "Terminal", "терминал": "Terminal", "налаштування": "System Settings", "настройки": "System Settings"]
 
     private var interjecting = false   // this recording, or its transcription, is a word to the running task
+    private var pendingDictationForTask = false
     /// The microphone is on, or what was said to a running task is still being recognised.
     var isCapturing: Bool { recorder != nil || interjecting }
     private var transcribing = false
@@ -273,6 +278,7 @@ final class VoiceController {
 
     private func newRequest() {
         interjecting = false
+        pendingDictationForTask = false
         transcribing = false
         generation += 1
         request.cancel()
@@ -322,6 +328,40 @@ final class VoiceController {
     private var wasQuestion = false
 
     func talkDown() { startListening(auto: false) }                       // hold mode: key down
+
+    /// Top bar mic button: starts dictation, stops if recording, or re-dictates if waiting for confirmation.
+    func toggleDictationFromBar() {
+        if agent.stopped { return say("Stopped. Press Resume first.") }
+        if case .confirmDictation = agent.voice {
+            timeout?.cancel()
+            pendingDictationForTask = false
+            agent.voice = .idle
+            startListening(auto: true)
+            return
+        }
+        if recorder != nil { talkUp() } else { startListening(auto: true) }
+    }
+
+    func confirmDictation() {
+        guard case .confirmDictation(let text) = agent.voice, !agent.stopped else { return }
+        timeout?.cancel()
+        let forTask = pendingDictationForTask
+        pendingDictationForTask = false
+        agent.voice = .thinking
+        handle(text, forTask: forTask, preconfirmed: true)
+    }
+
+    func cancelDictation() {
+        guard case .confirmDictation(let text) = agent.voice else { return }
+        timeout?.cancel()
+        let forTask = pendingDictationForTask
+        pendingDictationForTask = false
+        Journal.shared.log(heard: text, action: "dictation", result: "declined")
+        agent.voice = .idle
+        if forTask || AgentLoop.shared.isPaused {
+            AgentLoop.shared.interjectionEnded("Cancelled")
+        }
+    }
 
     /// Tap mode: one tap starts, the next tap (or 1.2 s of silence after you spoke) sends.
     func talkToggle() {
@@ -414,12 +454,23 @@ final class VoiceController {
             self.transcribing = false
             self.tVoice = seconds
             if self.pending != nil { return self.handleAnswer(text) }
-            guard self.interjecting || AgentLoop.shared.isActive else { return self.handle(text) }
-            // Said to a running task: it gets the words, whatever wrote on the plate meanwhile.
-            guard let t = text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return self.endInterjection("Did not catch that") }
+            let forTask = self.interjecting || AgentLoop.shared.isActive
+            guard let raw = text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                if forTask { return self.endInterjection("Did not catch that") }
+                return self.say("Did not catch that (is Whisper installed?).")
+            }
+            let cleaned = Lexicon.shared.apply(raw)
+            self.pendingDictationForTask = forTask
             self.interjecting = false
-            self.agent.voice = .thinking
-            self.handle(t)
+            self.timeout?.cancel()
+            self.agent.voice = .confirmDictation(cleaned)
+            let w = DispatchWorkItem { [weak self] in
+                if case .confirmDictation(let t) = self?.agent.voice, t == cleaned {
+                    self?.cancelDictation()
+                }
+            }
+            self.timeout = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: w)
         }
     }
 
@@ -628,25 +679,26 @@ final class VoiceController {
     // MARK: whisper
     private func transcribe(_ wav: URL, isAnswer: Bool = false) -> String? {
         let cfg = SharedConfig.read()
+        let rawLang = (cfg["whisper_lang"] as? String ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+        let lang = rawLang.isEmpty ? "auto" : rawLang
         if (cfg["speech_engine"] as? String) == "apple" {
             let hints = isAnswer
                 ? ["yes", "yeah", "ok", "okay", "sure", "no", "nope", "cancel", "stop", "one", "two", "three"]
                 : ["Finder", "Safari", "Notes", "After Effects", "Final Cut Pro", "Downloads", "Desktop", "Documents", "Autopilot", "open", "quit", "hide", "select"]
                 + Lexicon.shared.promptWords.components(separatedBy: ", ").filter { !$0.isEmpty }
-            if let t = AppleSpeech.transcribe(wav, lang: "en", hints: hints), !t.isEmpty { return t }
+            if let t = AppleSpeech.transcribe(wav, lang: lang, hints: hints), !t.isEmpty { return t }
             // not available on-device / not allowed / nothing heard: fall through to Whisper
         }
         let model = cfg["whisper_model"] as? String ?? NSString(string: "~/whisper.cpp/models/ggml-small.bin").expandingTildeInPath
         let promptText = isAnswer
             ? "Yes, yeah, yep, ok, okay, sure, no, nope, cancel, stop, one, two, three."
             : "Open, quit, select, go to, folder, file, Finder, After Effects, Downloads, Desktop, Documents." + (Lexicon.shared.promptWords.isEmpty ? "" : " " + Lexicon.shared.promptWords + ".")
-        if let fastText = WhisperServer.shared.transcribe(wav: wav, prompt: promptText, model: model) {
+        if let fastText = WhisperServer.shared.transcribe(wav: wav, prompt: promptText, model: model, lang: lang) {
             let cleaned = fastText.replacingOccurrences(of: "[\\[\\(][^\\]\\)]*[\\]\\)]", with: " ", options: .regularExpression)
                 .split(whereSeparator: \.isWhitespace).joined(separator: " ")
             if !cleaned.isEmpty { return cleaned }
         }
         let cli = NSString(string: "~/whisper.cpp/build/bin/whisper-cli").expandingTildeInPath
-        let lang = "en"                                    // English only
         guard FileManager.default.fileExists(atPath: cli), FileManager.default.fileExists(atPath: model) else { return nil }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: cli)
@@ -785,7 +837,7 @@ final class VoiceController {
         handle(text)
     }
 
-    private func handle(_ text: String?) {
+    private func handle(_ text: String?, forTask: Bool = false, preconfirmed: Bool = false) {
         guard agent.voice == .thinking else { return }             // cancelled by Stop meanwhile
         guard var text = text, !text.isEmpty else { return say("Did not catch that (is Whisper installed?).") }
         text = Lexicon.shared.apply(text)                          // your own corrections
@@ -794,7 +846,7 @@ final class VoiceController {
         unclearReplies = 0
 
         // Live SkyDive steering if an agent loop is currently active
-        if AgentLoop.shared.isActive {
+        if forTask || AgentLoop.shared.isActive {
             if Self.isStopCommand(text) {
                 agent.stop()
                 return
@@ -811,13 +863,23 @@ final class VoiceController {
             let t0 = Date()
             let out = self.resolve(text)
             return (out, Date().timeIntervalSince(t0))
-        }) { out, seconds in self.tUnderstand = seconds; self.deliver(out, text) }
+        }) { out, seconds in self.tUnderstand = seconds; self.deliver(out, text, preconfirmed: preconfirmed) }
     }
 
-    private func deliver(_ out: Outcome, _ text: String) {
+    private func deliver(_ out: Outcome, _ text: String, preconfirmed: Bool = false) {
         guard agent.voice == .thinking else { return }
         switch out {
-        case .state(let s): ask(s)
+        case .state(let s):
+            if preconfirmed && s.isConfirm {
+                if case .confirmTask = s {
+                    ask(s)
+                } else {
+                    agent.voice = s
+                    confirmYes()
+                }
+            } else {
+                ask(s)
+            }
         case .say(let m, let t): Journal.shared.log(heard: text, action: "no action", target: m, result: "not understood"); say(m, seconds: t)
         case .answer(let a, let fromScreen, let box): Journal.shared.log(heard: text, action: "answer", result: "done" + timing); showAnswer(a, fromScreen: fromScreen, box: box)
         case .suggest(let items, let plan): Journal.shared.log(heard: text, action: "suggestions", target: items.map { $0.label }.joined(separator: " | "), result: "shown"); showSuggestions(items, plan: plan)

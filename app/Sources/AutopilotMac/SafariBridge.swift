@@ -38,8 +38,22 @@ final class SafariBridge {
     function apName(el) {
       var isPwd = (el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'password')
         || (el.getAttribute('autocomplete') || '').toLowerCase().indexOf('password') !== -1;
-      var named = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
+      var named = el.getAttribute('aria-label') || el.getAttribute('aria-placeholder') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
       return (named || el.innerText || (isPwd ? 'Password' : (el.value || ''))).trim().replace(/\\s+/g, ' ').slice(0, 80);
+    }
+    """
+
+    /// Pierces Shadow DOM to locate the real active element and finds the root contenteditable host.
+    private static let deepActiveJS = """
+    function deepActive() {
+      var a = document.activeElement;
+      while (a && a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; }
+      return a;
+    }
+    function editableRoot(el) {
+      var cur = el;
+      while (cur && cur.parentElement && cur.parentElement.isContentEditable) { cur = cur.parentElement; }
+      return cur;
     }
     """
 
@@ -367,7 +381,9 @@ final class SafariBridge {
               var expectedLabel = \(Self.jsonLiteral(item.label));
               var expectedRole = \(Self.jsonLiteral(item.axRole));
               \(Self.elementNameJS)
+              \(Self.deepActiveJS)
               var isDouble = \(action.kind == .doubleClick ? "true" : "false");
+              var isRight = \(action.kind == .rightClick ? "true" : "false");
               function findByUID(root) {
                 if (!root) return null;
                 var direct = root.querySelector ? root.querySelector('[data-ap-uid="' + uid + '"]') : null;
@@ -382,10 +398,13 @@ final class SafariBridge {
                 return null;
               }
               function domSig() {
+                var da = deepActive();
+                var focusSig = da ? (da.tagName + ':' + (da.getAttribute('data-ap-uid') || '')) : '';
                 return [
                   location.href,
                   document.querySelectorAll('[role="dialog"],dialog,[aria-modal="true"]').length,
-                  document.body ? document.body.innerText.length : 0
+                  document.body ? document.body.innerText.length : 0,
+                  focusSig
                 ].join('|');
               }
               var el = findByUID(document);
@@ -401,15 +420,34 @@ final class SafariBridge {
               el.scrollIntoView({block:'nearest', inline:'nearest'});
               try { el.focus({preventScroll:true}); } catch(e) {}
               var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-              var opts = {bubbles:true, cancelable:true, view:window, clientX:cx, clientY:cy};
-              el.dispatchEvent(new PointerEvent('pointerdown', opts));
-              el.dispatchEvent(new MouseEvent('mousedown', opts));
-              el.dispatchEvent(new PointerEvent('pointerup', opts));
-              el.dispatchEvent(new MouseEvent('mouseup', opts));
-              el.click();
-              if (isDouble) {
+              if (isRight) {
+                var ropts = {bubbles:true, cancelable:true, view:window, clientX:cx, clientY:cy, button:2, buttons:2};
+                el.dispatchEvent(new PointerEvent('pointerdown', ropts));
+                el.dispatchEvent(new MouseEvent('mousedown', ropts));
+                el.dispatchEvent(new PointerEvent('pointerup', ropts));
+                el.dispatchEvent(new MouseEvent('mouseup', ropts));
+                el.dispatchEvent(new MouseEvent('contextmenu', ropts));
+              } else {
+                var opts = {bubbles:true, cancelable:true, view:window, clientX:cx, clientY:cy};
+                el.dispatchEvent(new PointerEvent('pointerdown', opts));
+                el.dispatchEvent(new MouseEvent('mousedown', opts));
+                el.dispatchEvent(new PointerEvent('pointerup', opts));
+                el.dispatchEvent(new MouseEvent('mouseup', opts));
                 el.click();
-                el.dispatchEvent(new MouseEvent('dblclick', opts));
+                if (isDouble) {
+                  el.click();
+                  el.dispatchEvent(new MouseEvent('dblclick', opts));
+                }
+                if (el.isContentEditable && window.getSelection) {
+                  var sel = window.getSelection();
+                  if (sel && (sel.rangeCount === 0 || !el.contains(sel.anchorNode))) {
+                    var cr = document.createRange();
+                    cr.selectNodeContents(el);
+                    cr.collapse(false);
+                    sel.removeAllRanges();
+                    sel.addRange(cr);
+                  }
+                }
               }
               return JSON.stringify({ok:true, beforeSig:beforeSig});
             })()
@@ -439,6 +477,7 @@ final class SafariBridge {
             let sigJS = """
             (function(){
               var uid = \(Self.jsonLiteral(item.uid));
+              \(Self.deepActiveJS)
               function findByUID(root) {
                 if (!root) return null;
                 var d = root.querySelector ? root.querySelector('[data-ap-uid="' + uid + '"]') : null;
@@ -450,7 +489,9 @@ final class SafariBridge {
                 return null;
               }
               var el = findByUID(document);
-              var base = [location.href, document.querySelectorAll('[role="dialog"],dialog,[aria-modal="true"]').length, document.body ? document.body.innerText.length : 0].join('|');
+              var da = deepActive();
+              var focusSig = da ? (da.tagName + ':' + (da.getAttribute('data-ap-uid') || '')) : '';
+              var base = [location.href, document.querySelectorAll('[role="dialog"],dialog,[aria-modal="true"]').length, document.body ? document.body.innerText.length : 0, focusSig].join('|');
               if (!el) return base + '|gone';
               return base + '|' + (el.getAttribute('aria-expanded')||'') + '|' + (el.getAttribute('aria-checked')||'') + '|' + (el.getAttribute('aria-selected')||'') + '|' + (!!el.disabled);
             })()
@@ -490,8 +531,24 @@ final class SafariBridge {
               el.scrollIntoView({block:'nearest', inline:'nearest'});
               try { el.focus({preventScroll:true}); } catch(e) {}
               if (el.isContentEditable) {
-                document.execCommand('selectAll', false, null);
-                document.execCommand('insertText', false, txt);
+                var sel = window.getSelection ? window.getSelection() : null;
+                if (sel) {
+                  var range = document.createRange();
+                  range.selectNodeContents(el);
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                } else {
+                  document.execCommand('selectAll', false, null);
+                }
+                var inserted = false;
+                try { inserted = !!document.execCommand('insertText', false, txt); } catch(e) { inserted = false; }
+                if (!inserted) {
+                  el.dispatchEvent(new InputEvent('beforeinput', {bubbles:true, cancelable:true, data:txt, inputType:'insertText'}));
+                  el.textContent = txt;
+                  el.dispatchEvent(new InputEvent('input', {bubbles:true, data:txt, inputType:'insertText'}));
+                }
+                el.dispatchEvent(new Event('change', {bubbles:true}));
+                return JSON.stringify({ok:true});
               } else if (el.tagName === 'TEXTAREA') {
                 var desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
                 if (desc && desc.set) desc.set.call(el, txt); else el.value = txt;
@@ -533,7 +590,17 @@ final class SafariBridge {
                 let js = """
                 (function(){
                   var uid = \(Self.jsonLiteral(item.uid));
-                  var el = document.querySelector('[data-ap-uid="' + uid + '"]');
+                  function findByUID(root) {
+                    if (!root) return null;
+                    var d = root.querySelector ? root.querySelector('[data-ap-uid="' + uid + '"]') : null;
+                    if (d) return d;
+                    var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                    for (var i = 0; i < all.length; i++) {
+                      if (all[i].shadowRoot) { var f = findByUID(all[i].shadowRoot); if (f) return f; }
+                    }
+                    return null;
+                  }
+                  var el = findByUID(document);
                   if (el) {
                     el.dispatchEvent(new MouseEvent('mouseover', {bubbles:true}));
                     el.dispatchEvent(new MouseEvent('mouseenter', {bubbles:false}));
@@ -558,9 +625,20 @@ final class SafariBridge {
             if norm == "cmd+a" {
                 let js = """
                 (function(){
-                  var el = document.activeElement;
-                  if (el && typeof el.select === 'function') { el.select(); }
-                  else { document.execCommand('selectAll', false, null); }
+                  \(Self.deepActiveJS)
+                  var el = deepActive();
+                  if (el && typeof el.select === 'function') {
+                    el.select();
+                  } else if (el && el.isContentEditable && window.getSelection) {
+                    var ed = editableRoot(el);
+                    var sel = window.getSelection();
+                    var range = document.createRange();
+                    range.selectNodeContents(ed);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                  } else {
+                    document.execCommand('selectAll', false, null);
+                  }
                   return 'ok';
                 })()
                 """
@@ -575,21 +653,43 @@ final class SafariBridge {
                 let pasteStr = NSPasteboard.general.string(forType: .string) ?? ""
                 let js = """
                 (function(){
+                  \(Self.deepActiveJS)
                   var txt = \(Self.jsonLiteral(pasteStr));
-                  var el = document.activeElement;
+                  var el = deepActive();
                   if (!el) return JSON.stringify({ok:false, reason:'no_focus'});
-                  var isEd = el.isContentEditable || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && (el.type||'').toLowerCase() !== 'password');
+                  var isPwd = (el.tagName === 'INPUT' && (el.type||'').toLowerCase() === 'password')
+                    || (el.getAttribute && (el.getAttribute('autocomplete')||'').toLowerCase().indexOf('password') !== -1);
+                  if (isPwd) return JSON.stringify({ok:false, reason:'password'});
+                  var isEd = el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'INPUT';
                   if (!isEd) return JSON.stringify({ok:false, reason:'not_editable'});
                   if (el.isContentEditable) {
-                    document.execCommand('insertText', false, txt);
-                  } else if (el.tagName === 'TEXTAREA') {
-                    var d1 = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
-                    if (d1 && d1.set) d1.set.call(el, txt); else el.value = txt;
-                  } else {
-                    var d2 = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-                    if (d2 && d2.set) d2.set.call(el, txt); else el.value = txt;
+                    var ed = editableRoot(el);
+                    var sel = window.getSelection ? window.getSelection() : null;
+                    if (sel && (sel.rangeCount === 0 || !ed.contains(sel.anchorNode))) {
+                      var cr = document.createRange();
+                      cr.selectNodeContents(ed);
+                      cr.collapse(false);
+                      sel.removeAllRanges();
+                      sel.addRange(cr);
+                    }
+                    var ins = false;
+                    try { ins = !!document.execCommand('insertText', false, txt); } catch(e) { ins = false; }
+                    if (!ins) {
+                      el.dispatchEvent(new InputEvent('input', {bubbles:true, data:txt, inputType:'insertFromPaste'}));
+                    }
+                    el.dispatchEvent(new Event('change', {bubbles:true}));
+                    return JSON.stringify({ok:true});
                   }
-                  el.dispatchEvent(new InputEvent('input', {bubbles:true, data:txt, inputType:'insertText'}));
+                  var val = el.value || '';
+                  var s = (typeof el.selectionStart === 'number') ? el.selectionStart : val.length;
+                  var e = (typeof el.selectionEnd === 'number') ? el.selectionEnd : s;
+                  var nextVal = val.slice(0, s) + txt + val.slice(e);
+                  var pos = s + txt.length;
+                  var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                  var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                  if (desc && desc.set) desc.set.call(el, nextVal); else el.value = nextVal;
+                  try { if (typeof el.setSelectionRange === 'function') el.setSelectionRange(pos, pos); } catch(err) {}
+                  el.dispatchEvent(new InputEvent('input', {bubbles:true, data:txt, inputType:'insertFromPaste'}));
                   el.dispatchEvent(new Event('change', {bubbles:true}));
                   return JSON.stringify({ok:true});
                 })()
@@ -601,8 +701,326 @@ final class SafariBridge {
                     // It may have pasted already: a fallback cmd+v could paste twice.
                     return (false, false, err ?? "Safari did not confirm the paste.")
                 }
+                if (j["reason"] as? String) == "password" {
+                    return (false, false, "Safari password fields are not touched.")
+                }
                 // ok:false means the script touched nothing, so the native paste is safe to try.
                 return (j["ok"] as? Bool) == true ? (true, false, nil) : (false, true, nil)
+            }
+            if ["left", "right", "up", "down", "home", "end"].contains(combo.key), !combo.ctrl {
+                let js = """
+                (function(){
+                  \(Self.deepActiveJS)
+                  var key = \(Self.jsonLiteral(combo.key));
+                  var cmd = \(combo.cmd ? "true" : "false");
+                  var alt = \(combo.alt ? "true" : "false");
+                  var shift = \(combo.shift ? "true" : "false");
+                  var el = deepActive();
+                  var isPwd = el && ((el.tagName === 'INPUT' && (el.type||'').toLowerCase() === 'password')
+                    || (el.getAttribute && (el.getAttribute('autocomplete')||'').toLowerCase().indexOf('password') !== -1));
+                  if (isPwd) return JSON.stringify({ok:false, reason:'password'});
+                  function isWordChar(ch) { return !/[\\s.,;:!?()\\[\\]{}"'`\\/\\\\-]/.test(ch); }
+                  function prevWord(v, pos) {
+                    var i = pos;
+                    while (i > 0 && !isWordChar(v[i - 1])) i--;
+                    while (i > 0 && isWordChar(v[i - 1])) i--;
+                    return i;
+                  }
+                  function nextWord(v, pos) {
+                    var i = pos, n = v.length;
+                    while (i < n && !isWordChar(v[i])) i++;
+                    while (i < n && isWordChar(v[i])) i++;
+                    return i;
+                  }
+                  function lineStart(v, pos) {
+                    if (pos <= 0) return 0;
+                    var i = v.lastIndexOf('\\n', pos - 1);
+                    return i === -1 ? 0 : i + 1;
+                  }
+                  function lineEnd(v, pos) {
+                    var i = v.indexOf('\\n', pos);
+                    return i === -1 ? v.length : i;
+                  }
+                  var inputType = el && el.tagName === 'INPUT' ? ((el.getAttribute('type')||'').toLowerCase()) : '';
+                  var isTextInput = el && (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && ['text','search','url','tel',''].indexOf(inputType) !== -1));
+                  if (isTextInput) {
+                    var val = el.value || '';
+                    var len = val.length;
+                    var s = (typeof el.selectionStart === 'number') ? el.selectionStart : len;
+                    var e = (typeof el.selectionEnd === 'number') ? el.selectionEnd : s;
+                    var curDir = el.selectionDirection === 'backward' ? 'backward' : 'forward';
+                    var anchor = curDir === 'backward' ? e : s;
+                    var focus = curDir === 'backward' ? s : e;
+                    var nf = focus;
+                    if (key === 'up') {
+                      if (cmd) nf = 0;
+                      else {
+                        var ls = lineStart(val, focus);
+                        if (ls === 0) nf = 0;
+                        else {
+                          var col = focus - ls;
+                          var pls = lineStart(val, ls - 1);
+                          nf = Math.min(ls - 1, pls + col);
+                        }
+                      }
+                    } else if (key === 'down') {
+                      if (cmd) nf = len;
+                      else {
+                        var le = lineEnd(val, focus);
+                        if (le >= len) nf = len;
+                        else {
+                          var ls2 = lineStart(val, focus);
+                          var col2 = focus - ls2;
+                          var nls = le + 1;
+                          nf = Math.min(lineEnd(val, nls), nls + col2);
+                        }
+                      }
+                    } else if (key === 'home') {
+                      nf = cmd ? 0 : lineStart(val, focus);
+                    } else if (key === 'end') {
+                      nf = cmd ? len : lineEnd(val, focus);
+                    } else if (key === 'left') {
+                      if (cmd) nf = lineStart(val, focus);
+                      else if (alt) nf = prevWord(val, focus);
+                      else if (!shift && s !== e) nf = s;
+                      else nf = Math.max(0, focus - 1);
+                    } else if (key === 'right') {
+                      if (cmd) nf = lineEnd(val, focus);
+                      else if (alt) nf = nextWord(val, focus);
+                      else if (!shift && s !== e) nf = e;
+                      else nf = Math.min(len, focus + 1);
+                    }
+                    if (shift) {
+                      if (nf < anchor) el.setSelectionRange(nf, anchor, 'backward');
+                      else el.setSelectionRange(anchor, nf, 'forward');
+                    } else {
+                      el.setSelectionRange(nf, nf, 'none');
+                    }
+                    return JSON.stringify({ok:true});
+                  }
+                  if (el && el.isContentEditable && window.getSelection) {
+                    var ed = editableRoot(el);
+                    var sel = window.getSelection();
+                    if (!sel) return JSON.stringify({ok:false, reason:'no_selection'});
+                    if (sel.rangeCount === 0 || !ed.contains(sel.anchorNode)) {
+                      var r0 = document.createRange();
+                      r0.selectNodeContents(ed);
+                      r0.collapse(key === 'up' || key === 'home');
+                      sel.removeAllRanges();
+                      sel.addRange(r0);
+                    }
+                    if (cmd && (key === 'down' || key === 'up')) {
+                      if (key === 'down') {
+                        if (shift && typeof sel.extend === 'function') {
+                          sel.extend(ed, ed.childNodes.length);
+                        } else {
+                          var rd = document.createRange();
+                          rd.selectNodeContents(ed);
+                          if (!shift) rd.collapse(false);
+                          sel.removeAllRanges();
+                          sel.addRange(rd);
+                        }
+                      } else {
+                        if (shift && typeof sel.extend === 'function') {
+                          sel.extend(ed, 0);
+                        } else {
+                          var ru = document.createRange();
+                          ru.selectNodeContents(ed);
+                          ru.collapse(true);
+                          sel.removeAllRanges();
+                          sel.addRange(ru);
+                        }
+                      }
+                      return JSON.stringify({ok:true});
+                    }
+                    var dir = (key === 'left' || key === 'up' || key === 'home') ? 'backward' : 'forward';
+                    var gran = 'character';
+                    if (key === 'left' || key === 'right') gran = cmd ? 'lineboundary' : (alt ? 'word' : 'character');
+                    else if (key === 'home' || key === 'end') gran = cmd ? 'documentboundary' : 'lineboundary';
+                    else if (key === 'up' || key === 'down') gran = 'line';
+                    if (typeof sel.modify === 'function') {
+                      sel.modify(shift ? 'extend' : 'move', dir, gran);
+                    }
+                    return JSON.stringify({ok:true});
+                  }
+                  if (key === 'down') {
+                    if (cmd) window.scrollTo(0, document.documentElement.scrollHeight);
+                    else window.scrollBy(0, 120);
+                  } else if (key === 'up') {
+                    if (cmd) window.scrollTo(0, 0);
+                    else window.scrollBy(0, -120);
+                  } else if (key === 'home') {
+                    window.scrollTo(0, 0);
+                  } else if (key === 'end') {
+                    window.scrollTo(0, document.documentElement.scrollHeight);
+                  }
+                  return JSON.stringify({ok:true});
+                })()
+                """
+                let (raw, err) = doJavaScript(js, inTab: pin)
+                guard let raw = raw, err == nil,
+                      let data = raw.data(using: .utf8),
+                      let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return (false, false, err ?? "Could not navigate in Safari.")
+                }
+                if (j["reason"] as? String) == "password" {
+                    return (false, false, "Safari password fields are not touched.")
+                }
+                return ((j["ok"] as? Bool) == true, false, nil)
+            }
+            if ["delete", "forwarddelete", "return", "esc", "tab", "space"].contains(combo.key), !combo.cmd, !combo.ctrl {
+                let js = """
+                (function(){
+                  \(Self.deepActiveJS)
+                  var key = \(Self.jsonLiteral(combo.key));
+                  var alt = \(combo.alt ? "true" : "false");
+                  var shift = \(combo.shift ? "true" : "false");
+                  var el = deepActive();
+                  var isPwd = el && ((el.tagName === 'INPUT' && (el.type||'').toLowerCase() === 'password')
+                    || (el.getAttribute && (el.getAttribute('autocomplete')||'').toLowerCase().indexOf('password') !== -1));
+                  if (isPwd) return JSON.stringify({ok:false, reason:'password'});
+                  function isWordChar(ch) { return !/[\\s.,;:!?()\\[\\]{}"'`\\/\\\\-]/.test(ch); }
+                  function prevWord(v, pos) {
+                    var i = pos;
+                    while (i > 0 && !isWordChar(v[i - 1])) i--;
+                    while (i > 0 && isWordChar(v[i - 1])) i--;
+                    return i;
+                  }
+                  function nextWord(v, pos) {
+                    var i = pos, n = v.length;
+                    while (i < n && !isWordChar(v[i])) i++;
+                    while (i < n && isWordChar(v[i])) i++;
+                    return i;
+                  }
+                  function spliceValue(target, ins, delStart, delEnd, inputType) {
+                    var val = target.value || '';
+                    var nextVal = val.slice(0, delStart) + ins + val.slice(delEnd);
+                    var pos = delStart + ins.length;
+                    var proto = target.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                    var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                    if (desc && desc.set) desc.set.call(target, nextVal); else target.value = nextVal;
+                    try { if (typeof target.setSelectionRange === 'function') target.setSelectionRange(pos, pos); } catch(err) {}
+                    target.dispatchEvent(new InputEvent('input', {bubbles:true, data:ins || null, inputType:inputType}));
+                    target.dispatchEvent(new Event('change', {bubbles:true}));
+                  }
+                  var inputType = el && el.tagName === 'INPUT' ? ((el.getAttribute('type')||'').toLowerCase()) : '';
+                  var role = el && el.getAttribute ? ((el.getAttribute('role')||'').toLowerCase()) : '';
+                  var isTextInput = el && (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && ['button','submit','reset','checkbox','radio','file','hidden'].indexOf(inputType) === -1));
+                  if (key === 'delete' || key === 'forwarddelete') {
+                    var isForward = key === 'forwarddelete';
+                    if (isTextInput) {
+                      var val = el.value || '';
+                      var len = val.length;
+                      var s = (typeof el.selectionStart === 'number') ? el.selectionStart : len;
+                      var e = (typeof el.selectionEnd === 'number') ? el.selectionEnd : s;
+                      var ds = s, de = e;
+                      if (s === e) {
+                        if (isForward) de = alt ? nextWord(val, s) : Math.min(len, s + 1);
+                        else ds = alt ? prevWord(val, s) : Math.max(0, s - 1);
+                      }
+                      spliceValue(el, '', ds, de, isForward ? 'deleteContentForward' : 'deleteContentBackward');
+                      return JSON.stringify({ok:true});
+                    }
+                    if (el && el.isContentEditable) {
+                      var ed = editableRoot(el);
+                      var sel = window.getSelection ? window.getSelection() : null;
+                      if (sel && (sel.rangeCount === 0 || !ed.contains(sel.anchorNode))) {
+                        var cr = document.createRange();
+                        cr.selectNodeContents(ed);
+                        cr.collapse(false);
+                        sel.removeAllRanges();
+                        sel.addRange(cr);
+                      }
+                      if (alt && sel && sel.isCollapsed && typeof sel.modify === 'function') {
+                        sel.modify('extend', isForward ? 'forward' : 'backward', 'word');
+                      }
+                      document.execCommand(isForward ? 'forwardDelete' : 'delete', false, null);
+                      el.dispatchEvent(new Event('change', {bubbles:true}));
+                      return JSON.stringify({ok:true});
+                    }
+                    return JSON.stringify({ok:true});
+                  }
+                  if (key === 'return') {
+                    if (el && el.tagName === 'TEXTAREA') {
+                      var vs = (typeof el.selectionStart === 'number') ? el.selectionStart : (el.value || '').length;
+                      var ve = (typeof el.selectionEnd === 'number') ? el.selectionEnd : vs;
+                      spliceValue(el, '\\n', vs, ve, 'insertLineBreak');
+                    } else if (el && el.isContentEditable) {
+                      document.execCommand(shift ? 'insertLineBreak' : 'insertParagraph', false, null);
+                    } else if (el && el.tagName === 'INPUT') {
+                      var kd = new KeyboardEvent('keydown', {key:'Enter', code:'Enter', bubbles:true, cancelable:true});
+                      var cont = el.dispatchEvent(kd);
+                      el.dispatchEvent(new KeyboardEvent('keyup', {key:'Enter', code:'Enter', bubbles:true}));
+                      if (cont && el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+                    } else if (el && (el.tagName === 'BUTTON' || el.tagName === 'A' || role === 'button' || role === 'link')) {
+                      el.click();
+                    }
+                    return JSON.stringify({ok:true});
+                  }
+                  if (key === 'space') {
+                    if (isTextInput) {
+                      var ss = (typeof el.selectionStart === 'number') ? el.selectionStart : (el.value || '').length;
+                      var se = (typeof el.selectionEnd === 'number') ? el.selectionEnd : ss;
+                      spliceValue(el, ' ', ss, se, 'insertText');
+                    } else if (el && el.isContentEditable) {
+                      document.execCommand('insertText', false, ' ');
+                    } else if (el && (el.tagName === 'BUTTON' || (el.tagName === 'INPUT' && ['button','submit','reset','checkbox','radio'].indexOf(inputType) !== -1) || ['button','checkbox','radio','switch'].indexOf(role) !== -1)) {
+                      el.click();
+                    } else {
+                      window.scrollBy(0, shift ? -320 : 320);
+                    }
+                    return JSON.stringify({ok:true});
+                  }
+                  if (key === 'esc') {
+                    var target = el || document.body;
+                    if (target) {
+                      target.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', bubbles:true, cancelable:true}));
+                      target.dispatchEvent(new KeyboardEvent('keyup', {key:'Escape', code:'Escape', bubbles:true}));
+                    }
+                    return JSON.stringify({ok:true});
+                  }
+                  if (key === 'tab') {
+                    var tabSel = 'button, a[href], input:not([type="hidden"]), textarea, select, [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+                    var list = [];
+                    var seen = new Set();
+                    function collectTab(root) {
+                      if (!root) return;
+                      var kids = root.children || [];
+                      for (var i = 0; i < kids.length; i++) {
+                        var node = kids[i];
+                        if (!seen.has(node) && node.matches && node.matches(tabSel) && !node.disabled && (node.getAttribute('aria-disabled') || '').toLowerCase() !== 'true') {
+                          var st = window.getComputedStyle(node);
+                          var r = node.getBoundingClientRect();
+                          if (st && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
+                            seen.add(node);
+                            list.push(node);
+                          }
+                        }
+                        if (node.shadowRoot) collectTab(node.shadowRoot);
+                        collectTab(node);
+                      }
+                    }
+                    collectTab(document);
+                    if (list.length > 0) {
+                      var idx = el ? list.indexOf(el) : -1;
+                      var nextIdx = (idx + (shift ? -1 : 1) + list.length) % list.length;
+                      try { list[nextIdx].focus(); } catch(err) {}
+                    }
+                    return JSON.stringify({ok:true});
+                  }
+                  return JSON.stringify({ok:true});
+                })()
+                """
+                let (raw, err) = doJavaScript(js, inTab: pin)
+                guard let raw = raw, err == nil,
+                      let data = raw.data(using: .utf8),
+                      let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return (false, false, err ?? "Could not send key in Safari.")
+                }
+                if (j["reason"] as? String) == "password" {
+                    return (false, false, "Safari password fields are not touched.")
+                }
+                return ((j["ok"] as? Bool) == true, false, nil)
             }
             if combo.cmd {
                 return (false, true, nil)
@@ -620,8 +1038,9 @@ final class SafariBridge {
             }
             let js = """
             (function(){
+              \(Self.deepActiveJS)
               var k = \(Self.jsonLiteral(action.text));
-              var el = document.activeElement || document.body;
+              var el = deepActive() || document.body;
               if (el) {
                 el.dispatchEvent(new KeyboardEvent('keydown', {key:k, bubbles:true}));
                 el.dispatchEvent(new KeyboardEvent('keyup', {key:k, bubbles:true}));
@@ -657,95 +1076,134 @@ final class SafariBridge {
       \(elementNameJS)
       // marks from earlier observations must not answer for this one
       function clearMarks(root) {
-        var old = root.querySelectorAll('[data-ap-uid]');
+        if (!root) return;
+        var old = root.querySelectorAll ? root.querySelectorAll('[data-ap-uid]') : [];
         for (var i = 0; i < old.length; i++) old[i].removeAttribute('data-ap-uid');
-        var all = root.querySelectorAll('*');
+        var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
         for (var j = 0; j < all.length; j++) if (all[j].shadowRoot) clearMarks(all[j].shadowRoot);
       }
       clearMarks(document);
       var selector = 'button, a[href], input, textarea, select, summary, [role="button"], [role="link"], [role="tab"], [role="radio"], [role="checkbox"], [role="menuitem"], [role="option"], [role="switch"], [role="combobox"], [role="textbox"], [contenteditable="true"]';
-      var out = [];
+      var candidates = [];
       var iframes = [];
       var seen = new Set();
       var uidCounter = 1;
       var vw = window.innerWidth || 1000;
       var vh = window.innerHeight || 800;
 
+      function consider(el) {
+        if (candidates.length >= 260 || seen.has(el)) return;
+        seen.add(el);
+        var st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return;
+        var r = el.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4) return;
+        if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) return;
+
+        var tag = el.tagName || 'DIV';
+        var type = (el.getAttribute('type') || '').toLowerCase();
+        var auto = (el.getAttribute('autocomplete') || '').toLowerCase();
+        var roleAttr = (el.getAttribute('role') || '').toLowerCase();
+        var isPwd = (tag === 'INPUT' && type === 'password') || auto.indexOf('password') !== -1;
+        var isFile = (tag === 'INPUT' && type === 'file');
+
+        var axRole = 'AXButton';
+        if (isPwd) axRole = 'AXSecureTextField';
+        else if (tag === 'A' || roleAttr === 'link') axRole = 'AXLink';
+        else if (tag === 'TEXTAREA' || el.isContentEditable || roleAttr === 'textbox') axRole = 'AXTextArea';
+        else if (tag === 'INPUT') {
+          if (type === 'checkbox' || roleAttr === 'checkbox' || roleAttr === 'switch') axRole = 'AXCheckBox';
+          else if (type === 'radio' || roleAttr === 'radio') axRole = 'AXRadioButton';
+          else if (type === 'submit' || type === 'button' || type === 'reset' || type === 'file') axRole = 'AXButton';
+          else axRole = 'AXTextField';
+        } else if (tag === 'SELECT' || roleAttr === 'combobox') axRole = 'AXComboBox';
+        else if (roleAttr === 'tab') axRole = 'AXTab';
+        else if (roleAttr === 'menuitem' || roleAttr === 'option') axRole = 'AXMenuItem';
+        else if (roleAttr === 'radio') axRole = 'AXRadioButton';
+        else if (roleAttr === 'checkbox' || roleAttr === 'switch') axRole = 'AXCheckBox';
+
+        var named = el.getAttribute('aria-label') || el.getAttribute('aria-placeholder') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
+        var label = apName(el);
+        // Text the user typed, or a field's value, is content; a button's value is its name.
+        var isButtonInput = tag === 'INPUT' && (type === 'submit' || type === 'button' || type === 'reset');
+        var fromValue = !named && !isPwd && !isButtonInput &&
+          (el.isContentEditable || tag === 'TEXTAREA' || roleAttr === 'textbox' || (!el.innerText && !!el.value));
+
+        if (!label && axRole === 'AXButton') return;
+
+        candidates.push({
+          el: el,
+          isLink: axRole === 'AXLink',
+          tag: tag,
+          axRole: axRole,
+          label: label || axRole,
+          fromValue: fromValue && !!label,
+          isFile: isFile,
+          x: r.left,
+          y: r.top,
+          w: r.width,
+          h: r.height
+        });
+      }
+
       function walk(root) {
-        if (!root) return;
-        var list = root.querySelectorAll ? root.querySelectorAll(selector) : [];
-        for (var i = 0; i < list.length && out.length < 90; i++) {
-          var el = list[i];
-          if (seen.has(el)) continue;
-          seen.add(el);
-          var st = window.getComputedStyle(el);
-          if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) continue;
-          var r = el.getBoundingClientRect();
-          if (r.width < 4 || r.height < 4) continue;
-          if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
-
-          var tag = el.tagName || 'DIV';
-          var type = (el.getAttribute('type') || '').toLowerCase();
-          var auto = (el.getAttribute('autocomplete') || '').toLowerCase();
-          var roleAttr = (el.getAttribute('role') || '').toLowerCase();
-          var isPwd = (tag === 'INPUT' && type === 'password') || auto.indexOf('password') !== -1;
-          var isFile = (tag === 'INPUT' && type === 'file');
-
-          var axRole = 'AXButton';
-          if (isPwd) axRole = 'AXSecureTextField';
-          else if (tag === 'A' || roleAttr === 'link') axRole = 'AXLink';
-          else if (tag === 'TEXTAREA' || el.isContentEditable || roleAttr === 'textbox') axRole = 'AXTextArea';
-          else if (tag === 'INPUT') {
-            if (type === 'checkbox' || roleAttr === 'checkbox' || roleAttr === 'switch') axRole = 'AXCheckBox';
-            else if (type === 'radio' || roleAttr === 'radio') axRole = 'AXRadioButton';
-            else if (type === 'submit' || type === 'button' || type === 'reset' || type === 'file') axRole = 'AXButton';
-            else axRole = 'AXTextField';
-          } else if (tag === 'SELECT' || roleAttr === 'combobox') axRole = 'AXComboBox';
-          else if (roleAttr === 'tab') axRole = 'AXTab';
-          else if (roleAttr === 'menuitem' || roleAttr === 'option') axRole = 'AXMenuItem';
-          else if (roleAttr === 'radio') axRole = 'AXRadioButton';
-          else if (roleAttr === 'checkbox' || roleAttr === 'switch') axRole = 'AXCheckBox';
-
-          var named = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
-          var label = apName(el);
-          // Text the user typed, or a field's value, is content; a button's value is its name.
-          var isButtonInput = tag === 'INPUT' && (type === 'submit' || type === 'button' || type === 'reset');
-          var fromValue = !named && !isPwd && !isButtonInput &&
-            (el.isContentEditable || tag === 'TEXTAREA' || roleAttr === 'textbox' || (!el.innerText && !!el.value));
-
-          if (!label && axRole === 'AXButton') continue;
-
-          var uid = 'ap-\(pass)-' + (uidCounter++);
-          el.setAttribute('data-ap-uid', uid);
-          out.push({
-            uid: uid,
-            tag: tag,
-            axRole: axRole,
-            label: label || axRole,
-            fromValue: fromValue && !!label,
-            isFile: isFile,
-            x: r.left,
-            y: r.top,
-            w: r.width,
-            h: r.height
-          });
-        }
-
-        var frames = root.querySelectorAll ? root.querySelectorAll('iframe') : [];
-        for (var f = 0; f < frames.length && iframes.length < 30; f++) {
-          var fr = frames[f].getBoundingClientRect();
-          if (fr.width > 20 && fr.height > 20 && fr.bottom > 0 && fr.top < vh) {
-            iframes.push({x: fr.left, y: fr.top, w: fr.width, h: fr.height});
+        if (!root || (candidates.length >= 260 && iframes.length >= 30)) return;
+        var kids = root.children || [];
+        for (var i = 0; i < kids.length; i++) {
+          if (candidates.length >= 260 && iframes.length >= 30) break;
+          var el = kids[i];
+          if (el.tagName === 'IFRAME' && iframes.length < 30) {
+            var fr = el.getBoundingClientRect();
+            if (fr.width > 20 && fr.height > 20 && fr.bottom > 0 && fr.top < vh) {
+              iframes.push({x: fr.left, y: fr.top, w: fr.width, h: fr.height});
+            }
           }
-        }
-
-        var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
-        for (var j = 0; j < all.length && out.length < 90; j++) {
-          if (all[j].shadowRoot) walk(all[j].shadowRoot);
+          if (candidates.length < 260 && el.matches && el.matches(selector)) {
+            consider(el);
+          }
+          if (el.shadowRoot) walk(el.shadowRoot);
+          walk(el);
         }
       }
 
       walk(document);
+
+      var chosen;
+      if (candidates.length <= 90) {
+        chosen = candidates;
+      } else {
+        var keep = new Set();
+        for (var a = 0; a < candidates.length && keep.size < 90; a++) {
+          if (!candidates[a].isLink) keep.add(a);
+        }
+        for (var b = 0; b < candidates.length && keep.size < 90; b++) {
+          if (candidates[b].isLink) keep.add(b);
+        }
+        chosen = [];
+        for (var c = 0; c < candidates.length; c++) {
+          if (keep.has(c)) chosen.push(candidates[c]);
+        }
+      }
+
+      var out = [];
+      for (var k = 0; k < chosen.length; k++) {
+        var item = chosen[k];
+        var uid = 'ap-\(pass)-' + (uidCounter++);
+        item.el.setAttribute('data-ap-uid', uid);
+        out.push({
+          uid: uid,
+          tag: item.tag,
+          axRole: item.axRole,
+          label: item.label,
+          fromValue: item.fromValue,
+          isFile: item.isFile,
+          x: item.x,
+          y: item.y,
+          w: item.w,
+          h: item.h
+        });
+      }
+
       return JSON.stringify({
         innerW: vw,
         innerH: vh,

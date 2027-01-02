@@ -55,7 +55,6 @@ struct StopBadgeView: View {
         if case .thinking = agent.voice, agent.shot != nil { return true }
         if case .suggest = agent.voice, agent.planGoal == nil { return true }
         if case .countdown = agent.voice { return true }
-        if agent.voice.heard != nil && !agent.stopped { return true }
         return wrapsTitle
     }
 
@@ -68,8 +67,9 @@ struct StopBadgeView: View {
     private var title: String {
         if agent.stopped { return "Stopped" }
         switch agent.voice {
-        case .listening: return agent.tapMode ? "Listening…  (pause to send)" : "Listening…  (release \(agent.talkKey.label))"
+        case .listening: return "Listening…"
         case .thinking: return "Thinking…"
+        case .confirmDictation(let t): return "“\(t)”"
         case .confirm(let app, _): return "Open \(app)?"
         case .confirmTask(let name, _): return "Run “\(name)”?"
         case .confirmQuit(let a, _): return "Quit \(a)?"
@@ -84,8 +84,12 @@ struct StopBadgeView: View {
         case .countdown(let t): return t
         case .recording(let n): return "Recording…  \(n) step\(n == 1 ? "" : "s")"
         case .step(let t, let real): return (real ? "" : "Dry-run  ") + t
-        case .idle: return agent.status == "Idle" ? "Autopilot active" : agent.status
+        case .idle: return agent.status == "Idle" ? (ScopeLock.shared.activeScope?.shortTitle ?? "Autopilot") : agent.status
         }
+    }
+
+    private var hasActiveWork: Bool {
+        AgentLoop.shared.isActive || agent.cursorVisible || agent.voice != .idle || agent.touchIDPromptActive
     }
 
     @ViewBuilder private var leadingIcon: some View {
@@ -97,6 +101,8 @@ struct StopBadgeView: View {
                 Circle().fill(Color.red).frame(width: 8, height: 8)
                     .opacity(pulse ? 0.35 : 1)
                     .animation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true), value: pulse)
+            case .confirmDictation:
+                Image(systemName: "mic.fill").font(.system(size: 11, weight: .semibold)).foregroundStyle(Color(Theme.accentA))
             case .thinking, .agentThinking:
                 ProgressView().controlSize(.mini).frame(width: 12, height: 12)
             case .message(let m):
@@ -105,7 +111,7 @@ struct StopBadgeView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(ok ? Color.green.opacity(0.9) : Color.secondary)
             default:
-                Image(systemName: "sparkles").font(.system(size: 11, weight: .semibold)).foregroundStyle(Color(Theme.accentA))
+                Image(systemName: "cursorarrow").font(.system(size: 11, weight: .semibold)).foregroundStyle(Color(Theme.accentA))
             }
         }
     }
@@ -116,9 +122,6 @@ struct StopBadgeView: View {
         HStack(spacing: 10) {
             leadingIcon
             VStack(alignment: .leading, spacing: 2) {
-                if let h = agent.voice.heard, !agent.stopped {
-                    Text("Heard: “\(h)”").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                }
                 if case .answer(let a) = agent.voice, let img = agent.shot {
                     AnswerCard(text: a, image: img)
                 } else if case .thinking = agent.voice, let img = agent.shot {
@@ -130,7 +133,6 @@ struct StopBadgeView: View {
                     Text("Plan ready — see the window in the centre").font(.system(size: 12, weight: .medium))
                 } else if case .suggest(let items) = agent.voice {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("Suggestions · press 1–3, Esc cancels").font(.system(size: 11)).foregroundStyle(.secondary)
                         ForEach(items.indices, id: \.self) { i in
                             Button { VoiceController.shared.choose(i) } label: {
                                 HStack(spacing: 8) {
@@ -167,66 +169,65 @@ struct StopBadgeView: View {
                 }
             }
             if !agent.stopped {
-                if agent.voice.isConfirm {
-                    pill("OK  ⏎", .green) { VoiceController.shared.confirmYes() }
-                    pill("No  Esc", .gray) { VoiceController.shared.confirmNo() }
+                if case .listening = agent.voice {
+                    pill("Done", Color(Theme.accentA)) { VoiceController.shared.talkUp() }
+                    iconPill("xmark", .gray, help: "Cancel") { VoiceController.shared.cancelListening() }
+                } else if case .confirmDictation = agent.voice {
+                    pill("OK", .green) { VoiceController.shared.confirmDictation() }
+                    iconPill("xmark", .gray, help: "Cancel") { VoiceController.shared.cancelDictation() }
+                } else if agent.voice.isConfirm {
+                    pill("OK", .green) { VoiceController.shared.confirmYes() }
+                    pill("No", .gray) { VoiceController.shared.confirmNo() }
                 } else if case .countdown = agent.voice {
-                    pill("Now  ⏎", .green) { VoiceController.shared.countdownNow() }
-                    pill("Cancel  Esc", .gray) { VoiceController.shared.cancelCountdown() }
+                    pill("Now", .green) { VoiceController.shared.countdownNow() }
+                    pill("Cancel", .gray) { VoiceController.shared.cancelCountdown() }
                 } else if case .agentStep = agent.voice {
-                    pill((AgentLoop.shared.isCountingDown ? "Now" : (AgentLoop.shared.isPaused ? "Resume" : "Click")) + "  ⏎", .green) { AgentLoop.shared.confirm() }
-                    pill("Stop  Esc", .red) { agent.stop() }
+                    pill(AgentLoop.shared.isCountingDown ? "Now" : (AgentLoop.shared.isPaused ? "Resume" : "Click"), .green) { AgentLoop.shared.confirm() }
+                    pill("Stop", .red) { agent.stop() }
                 } else if case .suggest = agent.voice {
-                    pill("Cancel  Esc", .gray) { agent.voice = .idle }
+                    pill("Cancel", .gray) { agent.voice = .idle }
                 } else if isAnswer {
                     pill("Reply", Color(Theme.accentB)) { VoiceController.shared.replyFromCard() }
-                    pill("Close  ⏎", .gray) { agent.voice = .idle }
+                    pill("Close", .gray) { agent.voice = .idle }
                 } else if case .recording = agent.voice {
                     pill("Finish", .green) { TaskRunner.shared.finishRecording() }
                     pill("Discard", .gray) { TaskRunner.shared.discardRecording() }
                 } else if case .step(_, let real) = agent.voice {
-                    pill((real ? "Click" : "Next") + "  ⏎", .green) { TaskRunner.shared.confirmStep() }
-                    pill("Cancel  Esc", .gray) { agent.stop() }
+                    pill(real ? "Click" : "Next", .green) { TaskRunner.shared.confirmStep() }
+                    pill("Cancel", .gray) { agent.stop() }
                 } else if case .message = agent.voice {
                     EmptyView()
                 } else {
+                    if agent.inputMode != 2 && !agent.touchIDPromptActive {
+                        iconPill("mic.fill", Color(Theme.accentA), help: "Dictate command (asks to confirm)") {
+                            VoiceController.shared.toggleDictationFromBar()
+                        }
+                    }
                     if agent.touchIDPromptActive {
-                        pill("Once", !customGraceSelected && agent.touchIDGraceChoice == 0 ? .blue : .secondary) {
+                        pill("Once", !customGraceSelected && agent.touchIDGraceChoice == 0 ? Color(Theme.accentA) : .secondary) {
                             customGraceSelected = false
                             agent.touchIDGraceChoice = 0
                         }
-                        pill("1m", !customGraceSelected && agent.touchIDGraceChoice == 60 ? .blue : .secondary) {
-                            customGraceSelected = false
-                            agent.touchIDGraceChoice = 60
-                        }
-                        pill("15m", !customGraceSelected && agent.touchIDGraceChoice == 900 ? .blue : .secondary) {
+                        pill("15m", !customGraceSelected && agent.touchIDGraceChoice == 900 ? Color(Theme.accentA) : .secondary) {
                             customGraceSelected = false
                             agent.touchIDGraceChoice = 900
                         }
-                        pill("1h", !customGraceSelected && agent.touchIDGraceChoice == 3600 ? .blue : .secondary) {
+                        pill("1h", !customGraceSelected && agent.touchIDGraceChoice == 3600 ? Color(Theme.accentA) : .secondary) {
                             customGraceSelected = false
                             agent.touchIDGraceChoice = 3600
                         }
-                        pill("Custom \(Biometric.formattedGrace(agent.customTouchIDGraceSeconds))", customGraceSelected ? .blue : .secondary) {
+                        pill("Custom \(Biometric.formattedGrace(agent.customTouchIDGraceSeconds))", customGraceSelected ? Color(Theme.accentA) : .secondary) {
                             customGraceSelected = true
                             agent.touchIDGraceChoice = agent.customTouchIDGraceSeconds
-                        }
-                        if customGraceSelected {
-                            pill("−", .secondary) {
-                                agent.adjustCustomTouchIDGrace(increase: false)
-                                agent.touchIDGraceChoice = agent.customTouchIDGraceSeconds
-                            }
-                            pill("+", .secondary) {
-                                agent.adjustCustomTouchIDGrace(increase: true)
-                                agent.touchIDGraceChoice = agent.customTouchIDGraceSeconds
-                            }
                         }
                     } else if agent.touchIDGraceRemaining > 0 {
                         pill("Touch ID \(Biometric.formattedGrace(agent.touchIDGraceRemaining)) ×", .green) {
                             Biometric.revokeGrace()
                         }
                     }
-                    pill("Stop  \(agent.stopKey.label)", .red) { agent.stop() }
+                    if hasActiveWork {
+                        pill("Stop", .red) { agent.stop() }
+                    }
                 }
             }
         }
@@ -255,13 +256,21 @@ struct StopBadgeView: View {
                 .background(Capsule().fill(c.opacity(0.88))).foregroundStyle(.white)
         }.buttonStyle(.plain)
     }
+
+    private func iconPill(_ symbol: String, _ c: Color, help: String = "", _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
+                .frame(width: 24, height: 22)
+                .background(Capsule().fill(c.opacity(0.88))).foregroundStyle(.white)
+        }.buttonStyle(.plain).help(help)
+    }
 }
 
 extension VoiceState {
-    /// Answers, questions, choices and steps appear next to the orb; listening / thinking / stop stay in the top bar.
+    /// Answers, questions, choices and steps appear next to the orb; listening / thinking / stop / dictation stay in the top bar.
     var nearCursor: Bool {
         switch self {
-        case .idle, .listening, .thinking, .recording: return false
+        case .idle, .listening, .thinking, .recording, .confirmDictation: return false
         default: return true
         }
     }
@@ -438,6 +447,7 @@ struct HintBarView: View {
         switch agent.voice {
         case .listening: return [agent.tapMode ? ([talk], "send") : ([talk], "release to send"), (["Esc"], "cancel")]
         case .thinking: return [(["Esc"], "cancel")]
+        case .confirmDictation: return [(["⏎"], "OK"), (["Esc"], "cancel")]
         case .confirm, .confirmTask, .confirmPath, .confirmReveal, .confirmQuit, .confirmURL: return [(["⏎"], "OK"), (["Esc"], "No"), agent.dialogue ? (["● listening"], "say yes / no") : ([talk], agent.tapMode ? "tap and say yes / no" : "hold and say yes / no")]
         case .suggest where agent.planGoal != nil: return [(["⏎"], "approve all"), (["1", "2", "3"], "only that step"), (["Esc"], "cancel")]
         case .suggest: return [(["1", "2", "3"], "choose"), (["⏎"], "first"), (["Esc"], "cancel"), agent.dialogue ? (["● listening"], "say a number") : ([talk], "say a number")]
@@ -691,7 +701,7 @@ extension VoiceState {
         default: return nil
         }
     }
-    var wantsEnter: Bool { switch self { case .step, .answer, .suggest, .countdown, .agentStep: return true; default: return isConfirm } }
+    var wantsEnter: Bool { switch self { case .step, .answer, .suggest, .countdown, .agentStep, .confirmDictation: return true; default: return isConfirm } }
     var wantsEsc: Bool { switch self { case .listening, .thinking, .agentThinking: return true; default: return wantsEnter } }
     var isConfirm: Bool { switch self { case .confirm, .confirmTask, .confirmPath, .confirmReveal, .confirmQuit, .confirmURL: return true; default: return false } }
     var isMessage: Bool { if case .message = self { return true }; return false }
